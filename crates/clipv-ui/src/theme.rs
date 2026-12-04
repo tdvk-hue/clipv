@@ -535,16 +535,15 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
   border: 1px solid rgba(128, 128, 128, 0.22);
 }
 .img-overlay-pill {
-  /* A quiet caption: soft scrim, no outline, regular weight. Still legible
-     on bright screenshots, but the picture stays the main thing. */
-  margin: 5px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background-color: rgba(10, 12, 18, 0.50);
-  color: rgba(248, 250, 252, 0.80);
-  font-size: 10px;
-  font-weight: 500;
-  font-feature-settings: "tnum";
+  /* Original badge shape, just more see-through so the picture leads. */
+  margin: 6px;
+  padding: 2px 7px;
+  border-radius: 7px;
+  background-color: rgba(10, 12, 18, 0.46);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(248, 250, 252, 0.66);
+  font-size: 10.5px;
+  font-weight: 600;
 }
 
 .card-tag-menu {

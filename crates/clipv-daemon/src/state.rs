@@ -52,12 +52,32 @@ fn normalize_fold(s: &str) -> String {
     s.nfkc().flat_map(|c| c.to_lowercase()).collect()
 }
 
-/// Moves a vault that cannot be opened out of the way (never deletes it) so
-/// history can be saved again instead of silently living in RAM forever.
+/// Moves a vault (and any encrypted image blobs) that cannot be opened out of
+/// the way (never deletes them) so history can be saved again cleanly without
+/// `gc_blobs()` wiping images that belong to the old vault.
 fn quarantine_vault(data_dir: &std::path::Path) -> bool {
+    let ts = now_secs();
     let from = data_dir.join("vault.enc");
-    let to = data_dir.join(format!("vault.unreadable-{}.enc", now_secs()));
-    fs::rename(from, to).is_ok()
+    let to = data_dir.join(format!("vault.unreadable-{ts}.enc"));
+    if fs::rename(from, to).is_err() {
+        return false;
+    }
+    let blobs = data_dir.join("blobs");
+    let has_blobs = fs::read_dir(&blobs)
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(false);
+    if has_blobs {
+        let blobs_to = data_dir.join(format!("blobs.unreadable-{ts}"));
+        if fs::rename(&blobs, blobs_to).is_ok() {
+            let _ = fs::create_dir_all(&blobs);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&blobs, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    true
 }
 
 fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
@@ -827,8 +847,12 @@ impl State {
                 let _ = fs::create_dir_all(self.data_dir.join("blobs"));
                 if let Ok(entries) = fs::read_dir(&self.data_dir) {
                     for ent in entries.flatten() {
-                        if ent.file_name().to_string_lossy().starts_with("vault.unreadable-") {
+                        let name = ent.file_name();
+                        let name = name.to_string_lossy();
+                        if name.starts_with("vault.unreadable-") {
                             let _ = fs::remove_file(ent.path());
+                        } else if name.starts_with("blobs.unreadable-") {
+                            let _ = fs::remove_dir_all(ent.path());
                         }
                     }
                 }
@@ -1116,6 +1140,8 @@ mod tests {
         let c = tempfile::tempdir().unwrap();
         let r = tempfile::tempdir().unwrap();
         fs::write(d.path().join("vault.enc"), b"CLPVgarbage that will not decrypt").unwrap();
+        fs::create_dir_all(d.path().join("blobs")).unwrap();
+        fs::write(d.path().join("blobs/abc123.enc"), b"CLPBencrypted-image").unwrap();
 
         let mut st = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
         st.unlock_with_key(Key::random());
@@ -1134,10 +1160,25 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(names.iter().any(|n| n.starts_with("vault.unreadable-")));
+        let blobs_backup = names.iter().find(|n| n.starts_with("blobs.unreadable-")).unwrap();
+        assert_eq!(
+            fs::read(d.path().join(blobs_backup).join("abc123.enc")).unwrap(),
+            b"CLPBencrypted-image"
+        );
         // A fresh, readable vault is being written again
         assert!(names.iter().any(|n| n == "vault.enc"));
         let kept = fs::read(d.path().join(names.iter().find(|n| n.starts_with("vault.unreadable-")).unwrap())).unwrap();
         assert_eq!(kept, b"CLPVgarbage that will not decrypt");
+
+        // WipeAll removes both the fresh vault and any quarantined backups
+        st.handle(Request::WipeAll);
+        let after_wipe: Vec<String> = fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!after_wipe.iter().any(|n| n.starts_with("vault.unreadable-")));
+        assert!(!after_wipe.iter().any(|n| n.starts_with("blobs.unreadable-")));
     }
 
     #[test]

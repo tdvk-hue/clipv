@@ -481,25 +481,6 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
 }
 
 /* ==================== SHARED CONTROLS ==================== */
-/* Hover labels: the popup window is transparent, so tooltips need their own
-   solid, readable bubble instead of inheriting "no background". */
-.dark-theme tooltip, .dark-theme tooltip.background {
-  background-color: rgba(28, 30, 38, 0.97);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 8px;
-  padding: 4px 9px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.50);
-}
-.dark-theme tooltip label { color: #F3F4F6; font-size: 11.5px; font-weight: 500; }
-.light-theme tooltip, .light-theme tooltip.background {
-  background-color: rgba(255, 255, 255, 0.98);
-  border: 1px solid rgba(15, 23, 42, 0.14);
-  border-radius: 8px;
-  padding: 4px 9px;
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
-}
-.light-theme tooltip label { color: #0F172A; font-size: 11.5px; font-weight: 500; }
-
 /* Card actions are always visible (never hidden until hover). */
 .card-actions { opacity: 1.0; }
 
@@ -839,12 +820,29 @@ pub fn dynamic_css(settings: &AppSettings, is_dark: bool) -> String {
     let mut css = String::new();
     if is_dark {
         css.push_str(&format!(
-            ".dark-theme .clipv-panel.glass {{ background-color: rgba(16, 17, 22, {op:.3}); }}\n"
+            ".dark-theme .clipv-panel.glass {{ background-color: rgba(16, 17, 22, {op:.3}); }}\n\
+             /* Tooltips live in a separate GTK top-level window without .dark-theme. */\n\
+             tooltip, tooltip.background {{\n\
+               background-color: rgba(28, 30, 38, 0.97);\n\
+               border: 1px solid rgba(255, 255, 255, 0.16);\n\
+               border-radius: 8px;\n\
+               padding: 4px 9px;\n\
+               box-shadow: 0 6px 18px rgba(0, 0, 0, 0.50);\n\
+             }}\n\
+             tooltip label {{ color: #F3F4F6; font-size: 11.5px; font-weight: 500; }}\n"
         ));
     } else {
         let light_op = (op + 0.08).clamp(0.55, 0.98);
         css.push_str(&format!(
-            ".light-theme .clipv-panel.glass {{ background-color: rgba(249, 250, 252, {light_op:.3}); }}\n"
+            ".light-theme .clipv-panel.glass {{ background-color: rgba(249, 250, 252, {light_op:.3}); }}\n\
+             tooltip, tooltip.background {{\n\
+               background-color: rgba(255, 255, 255, 0.98);\n\
+               border: 1px solid rgba(15, 23, 42, 0.14);\n\
+               border-radius: 8px;\n\
+               padding: 4px 9px;\n\
+               box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);\n\
+             }}\n\
+             tooltip label {{ color: #0F172A; font-size: 11.5px; font-weight: 500; }}\n"
         ));
     }
     for tag in TagColor::ALL {

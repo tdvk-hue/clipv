@@ -108,14 +108,15 @@ export default class ClipVBridge extends Extension {
                 this._onClipboardChanged();
         }, this);
 
-        // Global Super+V shortcut.
+        // Global Super+V shortcut (unique name avoids colliding with ai-launcher's toggle-shortcut).
         Main.wm.addKeybinding(
-            'toggle-shortcut',
+            'clipv-toggle-shortcut',
             this._settings,
             Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
             Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
             () => this._toggleUi(),
         );
+        this._clearFallbackCustomShortcut();
 
         if (!this._prewarmed) {
             this._prewarmId = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, PREWARM_DELAY_S, () => {
@@ -129,7 +130,7 @@ export default class ClipVBridge extends Extension {
     }
 
     disable() {
-        Main.wm.removeKeybinding('toggle-shortcut');
+        Main.wm.removeKeybinding('clipv-toggle-shortcut');
         if (this._prewarmId) {
             GLib.source_remove(this._prewarmId);
             this._prewarmId = 0;
@@ -155,6 +156,16 @@ export default class ClipVBridge extends Extension {
         }
         this._dbus?.unexport();
         this._dbus = null;
+    }
+
+    _clearFallbackCustomShortcut() {
+        try {
+            const kbPath = '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clipv/';
+            const mediaKeys = new Gio.Settings({schema_id: 'org.gnome.settings-daemon.plugins.media-keys'});
+            const list = mediaKeys.get_strv('custom-keybindings');
+            if (list.includes(kbPath))
+                mediaKeys.set_strv('custom-keybindings', list.filter(p => p !== kbPath));
+        } catch { /* ignore */ }
     }
 
     _uiProgram() {

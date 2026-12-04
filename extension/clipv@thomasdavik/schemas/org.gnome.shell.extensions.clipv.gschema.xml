@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
   <schema id="org.gnome.shell.extensions.clipv" path="/org/gnome/shell/extensions/clipv/">
-    <key name="toggle-shortcut" type="as">
+    <key name="clipv-toggle-shortcut" type="as">
       <default>['&lt;Super&gt;v']</default>
       <summary>Shortcut to toggle the ClipV clipboard popup</summary>
     </key>

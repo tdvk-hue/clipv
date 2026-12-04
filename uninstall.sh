@@ -20,7 +20,19 @@ rm -f "$HOME/.config/systemd/user/clipvd.service"
 rm -f "$HOME/.local/bin/clipvd" "$HOME/.local/bin/clipv-ui"
 rm -f "$HOME/.local/share/dbus-1/services/local.clipv.ui.service"
 rm -f "$HOME/.config/autostart/clipv-ui.desktop"
+rm -f "$HOME/.local/share/applications/local.clipv.ui.desktop"
 rm -rf "$HOME/.local/share/gnome-shell/extensions/$UUID"
+KB="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clipv/"
+KBS="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+dconf reset -f "$KB" 2>/dev/null || true
+LIST=$(dconf read "$KBS" 2>/dev/null || echo "")
+case "$LIST" in
+    *"'$KB'"*)
+        NEW=$(printf '%s' "$LIST" | sed -e "s#, '$KB'##; s#'$KB', ##; s#'$KB'##")
+        [ "$NEW" = "[]" ] && NEW="@as []"
+        dconf write "$KBS" "$NEW" 2>/dev/null || true
+        ;;
+esac
 systemctl --user daemon-reload 2>/dev/null || true
 
 if [ "$PURGE" = "1" ]; then

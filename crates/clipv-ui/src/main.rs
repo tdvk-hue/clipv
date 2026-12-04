@@ -563,12 +563,13 @@ impl ClipVApp {
 
         self.shown.set(true);
         self.was_active.set(false);
+        self.win.maximize();
+        self.win.present();
         if self.settings.borrow().glass_enabled {
             self.glass.start();
         } else {
             self.glass.stop();
         }
-        self.win.present();
         self.chrome.search_entry.grab_focus();
     }
 

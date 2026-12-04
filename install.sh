@@ -65,6 +65,21 @@ NoDisplay=true
 X-GNOME-Autostart-enabled=true
 DESK
 
+mkdir -p "$HOME/.local/share/applications"
+cat > "$HOME/.local/share/applications/local.clipv.ui.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=ClipV
+Comment=Clipboard history and Emoji picker (Super+V)
+Exec=$BIN_DIR/clipv-ui
+Icon=edit-paste
+DBusActivatable=true
+StartupNotify=true
+Categories=Utility;
+Keywords=clipboard;history;paste;emoji;win+v;
+DESK
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+
 echo "== Installing GNOME Shell 50/51 bridge extension"
 mkdir -p "$EXT/schemas"
 install -m 644 extension/clipv@thomasdavik/extension.js \
@@ -80,6 +95,20 @@ case "$CURRENT_TRAY" in
         gsettings set org.gnome.shell.keybindings toggle-message-tray "['<Super>m']"
         echo "Updated GNOME notification tray shortcut to Super+M (freeing Super+V for ClipV)"
         ;;
+esac
+
+# Instant <Super>v binding for the current session; the extension cleans this up
+# on next login once native clipv-toggle-shortcut loads in GNOME Shell.
+KB="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clipv/"
+KBS="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+dconf write "${KB}name" "'ClipV'"
+dconf write "${KB}command" "'$BIN_DIR/clipv-ui'"
+dconf write "${KB}binding" "'<Super>v'"
+LIST=$(dconf read "$KBS" 2>/dev/null || echo "")
+case "$LIST" in
+    *"$KB"*) ;;
+    ""|"@as []") dconf write "$KBS" "['$KB']" ;;
+    *) dconf write "$KBS" "${LIST%]}, '$KB']" ;;
 esac
 
 if ! gnome-extensions enable "$UUID" 2>/dev/null; then

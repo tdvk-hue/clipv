@@ -1,4 +1,4 @@
-use clipv_proto::{AnchorMode, AppSettings, ThemeMode};
+use clipv_proto::{AnchorMode, AppSettings, RetentionMode, ThemeMode};
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -175,7 +175,41 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     paste_row.append(&paste_sw);
     beh_group.append(&paste_row);
 
-    let lim_row = pref_row("History limit", Some("Pinned items are always kept"), true);
+    let ret_block = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    ret_block.add_css_class("pref-row");
+    ret_block.add_css_class("pref-row-sep");
+
+    let ret_top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    ret_top.set_valign(gtk::Align::Center);
+    let ret_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    ret_col.set_hexpand(true);
+    ret_col.set_valign(gtk::Align::Center);
+    let ret_t = gtk::Label::builder().label("Keep history").xalign(0.0).build();
+    ret_t.add_css_class("pref-row-title");
+    let ret_sub = gtk::Label::builder().label("Pinned items are always kept").xalign(0.0).build();
+    ret_sub.add_css_class("pref-row-sub");
+    ret_col.append(&ret_t);
+    ret_col.append(&ret_sub);
+    ret_top.append(&ret_col);
+
+    let ages: [u32; 5] = [7, 14, 30, 60, 90];
+    let cur_age = state.borrow().max_age_days;
+    let age_idx = ages
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.abs_diff(cur_age))
+        .map(|(i, _)| i)
+        .unwrap_or(2);
+    let age_seg = segmented(&["7d", "14d", "30d", "60d", "90d"], age_idx, {
+        let st = Rc::clone(&state);
+        let save = Rc::clone(&cb.on_save);
+        move |idx| {
+            st.borrow_mut().max_age_days = ages[idx];
+            save(st.borrow().clone());
+        }
+    });
+    make_bar_even(&age_seg);
+
     let limits = [100usize, 250, 500, 1000];
     let cur_lim = state.borrow().max_items;
     let lim_idx = limits
@@ -192,8 +226,39 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
             save(st.borrow().clone());
         }
     });
-    lim_row.append(&lim_seg);
-    beh_group.append(&lim_row);
+    make_bar_even(&lim_seg);
+
+    let is_age = state.borrow().retention_mode == RetentionMode::Age;
+    age_seg.set_visible(is_age);
+    lim_seg.set_visible(!is_age);
+
+    let mode_seg = segmented(
+        &["By age", "By count"],
+        if is_age { 0 } else { 1 },
+        {
+            let st = Rc::clone(&state);
+            let save = Rc::clone(&cb.on_save);
+            let age_w = age_seg.clone();
+            let lim_w = lim_seg.clone();
+            move |idx| {
+                let use_age = idx == 0;
+                st.borrow_mut().retention_mode = if use_age {
+                    RetentionMode::Age
+                } else {
+                    RetentionMode::Count
+                };
+                age_w.set_visible(use_age);
+                lim_w.set_visible(!use_age);
+                save(st.borrow().clone());
+            }
+        },
+    );
+    ret_top.append(&mode_seg);
+
+    ret_block.append(&ret_top);
+    ret_block.append(&age_seg);
+    ret_block.append(&lim_seg);
+    beh_group.append(&ret_block);
 
     body.append(&beh_group);
 
@@ -467,4 +532,14 @@ fn segmented(labels: &[&str], active_idx: usize, on_pick: impl Fn(usize) + 'stat
     }
 
     group
+}
+
+fn make_bar_even(bar: &gtk::Box) {
+    bar.set_hexpand(true);
+    bar.set_homogeneous(true);
+    let mut child = bar.first_child();
+    while let Some(c) = child {
+        c.set_hexpand(true);
+        child = c.next_sibling();
+    }
 }

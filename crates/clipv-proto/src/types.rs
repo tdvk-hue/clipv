@@ -184,12 +184,22 @@ pub enum AnchorMode {
     Center,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RetentionMode {
+    #[default]
+    Age,
+    Count,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
     pub auto_paste: bool,
     pub anchor_mode: AnchorMode,
+    pub retention_mode: RetentionMode,
+    pub max_age_days: u32,
     pub max_items: usize,
     pub max_image_mb: usize,
     pub glass_enabled: bool,
@@ -204,6 +214,8 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             auto_paste: true,
             anchor_mode: AnchorMode::Smart,
+            retention_mode: RetentionMode::Age,
+            max_age_days: 30,
             max_items: 250,
             max_image_mb: 15,
             glass_enabled: true,

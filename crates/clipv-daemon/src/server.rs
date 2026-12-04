@@ -88,13 +88,23 @@ pub fn serve() -> io::Result<()> {
     while !STOP.load(Ordering::Relaxed) {
         poll_fds[0].revents = 0;
         poll_fds[1].revents = 0;
-        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, -1) };
+        let rc = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, 3_600_000) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
+        }
+        if rc == 0 {
+            let pruned_rev = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.prune_expired().then(|| guard.revision())
+            };
+            if let Some(ver) = pruned_rev {
+                broadcast_change(&subs, ver);
+            }
+            continue;
         }
         if STOP.load(Ordering::Relaxed) || (poll_fds[1].revents & libc::POLLIN) != 0 {
             break;

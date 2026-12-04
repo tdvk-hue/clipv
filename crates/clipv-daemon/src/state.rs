@@ -5,7 +5,7 @@ use clipv_proto::ipc::{Reply, Request, runtime_dir};
 use clipv_proto::privacy::should_ignore_clip;
 use clipv_proto::search::fuzzy_token_score;
 use clipv_proto::{
-    AppSettings, ClipItem, ClipKind, FilterKind, StatusInfo, sha256_hex,
+    AppSettings, ClipItem, ClipKind, FilterKind, RetentionMode, StatusInfo, sha256_hex,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -28,6 +28,8 @@ pub fn config_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".config/clipv")
 }
+
+const SAFETY_CAP_UNPINNED: usize = 5000;
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -94,7 +96,7 @@ impl State {
             }
         }
 
-        let st = Self {
+        let mut st = Self {
             data_dir,
             config_dir,
             runtime_dir,
@@ -107,6 +109,9 @@ impl State {
             settings,
         };
         if st.key.is_some() && st.vault_loaded {
+            if st.enforce_retention() {
+                st.persist();
+            }
             st.gc_blobs();
         }
         st
@@ -215,7 +220,7 @@ impl State {
         self.key = Some(k);
         self.keyring_status = "ready (unlocked)".into();
         if self.vault_loaded {
-            self.enforce_limit();
+            self.enforce_retention();
             self.gc_blobs();
             self.persist();
         }
@@ -269,8 +274,31 @@ impl State {
         }
     }
 
-    fn enforce_limit(&mut self) {
-        let max_unpinned = self.settings.max_items.max(10);
+    pub fn prune_expired(&mut self) -> bool {
+        if self.settings.retention_mode != RetentionMode::Age {
+            return false;
+        }
+        if self.enforce_retention() {
+            self.revision += 1;
+            self.persist();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn enforce_retention(&mut self) -> bool {
+        let before = self.items.len();
+        let max_unpinned = match self.settings.retention_mode {
+            RetentionMode::Age => {
+                let days = self.settings.max_age_days.clamp(1, 3650) as u64;
+                let cutoff = now_secs().saturating_sub(days * 86_400);
+                self.items.retain(|it| it.pinned || it.used_at >= cutoff);
+                SAFETY_CAP_UNPINNED
+            }
+            RetentionMode::Count => self.settings.max_items.max(10),
+        };
+
         let mut unpinned_indices: Vec<usize> = self
             .items
             .iter()
@@ -279,20 +307,24 @@ impl State {
             .map(|(i, _)| i)
             .collect();
 
-        if unpinned_indices.len() <= max_unpinned {
-            return;
+        if unpinned_indices.len() > max_unpinned {
+            // Sort unpinned indices oldest used_at first so newest stay.
+            unpinned_indices.sort_by_key(|&i| (self.items[i].used_at, self.items[i].id));
+            let drop_count = unpinned_indices.len() - max_unpinned;
+            let to_drop: HashSet<usize> = unpinned_indices.into_iter().take(drop_count).collect();
+            let mut idx = 0;
+            self.items.retain(|_| {
+                let keep = !to_drop.contains(&idx);
+                idx += 1;
+                keep
+            });
         }
-        // Sort unpinned indices oldest used_at first so newest stay.
-        unpinned_indices.sort_by_key(|&i| (self.items[i].used_at, self.items[i].id));
-        let drop_count = unpinned_indices.len() - max_unpinned;
-        let to_drop: HashSet<usize> = unpinned_indices.into_iter().take(drop_count).collect();
-        let mut idx = 0;
-        self.items.retain(|_| {
-            let keep = !to_drop.contains(&idx);
-            idx += 1;
-            keep
-        });
-        self.gc_blobs();
+
+        let changed = self.items.len() != before;
+        if changed {
+            self.gc_blobs();
+        }
+        changed
     }
 
     fn push_clip(
@@ -372,7 +404,7 @@ impl State {
                 tag: None,
             };
             self.items.insert(0, item);
-            self.enforce_limit();
+            self.enforce_retention();
             self.revision += 1;
             self.persist();
             return Reply::Pushed { id: Some(id), ignored: false };
@@ -420,7 +452,7 @@ impl State {
             tag: None,
         };
         self.items.insert(0, item);
-        self.enforce_limit();
+        self.enforce_retention();
         self.revision += 1;
         self.persist();
         Reply::Pushed { id: Some(id), ignored: false }
@@ -514,6 +546,7 @@ impl State {
             Request::Ping => Reply::Pong,
             Request::Subscribe => Reply::Changed { version: self.revision },
             Request::Status => {
+                self.prune_expired();
                 let pinned_count = self.items.iter().filter(|i| i.pinned).count();
                 let blob_count = self
                     .items
@@ -534,9 +567,7 @@ impl State {
             Request::UpdateSettings { settings } => {
                 self.settings = settings;
                 save_settings(&self.config_dir, &self.settings);
-                let before = self.items.len();
-                self.enforce_limit();
-                if self.items.len() != before {
+                if self.enforce_retention() {
                     self.revision += 1;
                 }
                 self.persist();
@@ -546,6 +577,7 @@ impl State {
                 self.push_clip(mime, text, html, image_path, source_app, sensitive)
             }
             Request::List { query, filter, limit } => {
+                self.prune_expired();
                 let norm = normalize_fold(query.trim());
                 let tokens: Vec<String> = norm.split_whitespace().map(str::to_string).collect();
                 let mut scored: Vec<(i32, u64, u64, &ClipItem)> = self
@@ -722,8 +754,9 @@ mod tests {
         }) else { panic!() };
         assert_eq!(id1, id_dup);
 
-        // Push 12 more items with max_items = 10 -> pinned item must survive!
+        // Push 12 more items with retention_mode = Count & max_items = 10 -> pinned item must survive!
         let mut settings = AppSettings::default();
+        settings.retention_mode = RetentionMode::Count;
         settings.max_items = 10;
         st.handle(Request::UpdateSettings { settings });
 
@@ -920,5 +953,112 @@ mod tests {
             limit: 10,
         }) else { panic!() };
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn age_retention_prunes_old_unpinned_preserves_pinned_and_switches_to_count() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        // Verify defaults & legacy JSON backward compatibility
+        let def = AppSettings::default();
+        assert_eq!(def.retention_mode, RetentionMode::Age);
+        assert_eq!(def.max_age_days, 30);
+        let legacy: AppSettings = serde_json::from_str(r#"{"max_items": 250}"#).unwrap();
+        assert_eq!(legacy.retention_mode, RetentionMode::Age);
+        assert_eq!(legacy.max_age_days, 30);
+
+        // Push 3 items: old unpinned (35d ago), old pinned (35d ago), recent unpinned (5d ago)
+        let Reply::Pushed { id: Some(old_unpinned_id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("old unpinned".into()),
+            html: None,
+            image_path: None,
+            source_app: "notes".into(),
+            sensitive: false,
+        }) else { panic!() };
+        let Reply::Pushed { id: Some(old_pinned_id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("old pinned".into()),
+            html: None,
+            image_path: None,
+            source_app: "notes".into(),
+            sensitive: false,
+        }) else { panic!() };
+        st.handle(Request::TogglePin { id: old_pinned_id });
+        let Reply::Pushed { id: Some(recent_id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("recent unpinned".into()),
+            html: None,
+            image_path: None,
+            source_app: "notes".into(),
+            sensitive: false,
+        }) else { panic!() };
+
+        let now = now_secs();
+        for it in &mut st.items {
+            if it.id == old_unpinned_id || it.id == old_pinned_id {
+                it.used_at = now.saturating_sub(35 * 86_400);
+            } else if it.id == recent_id {
+                it.used_at = now.saturating_sub(5 * 86_400);
+            }
+        }
+
+        // Listing in default 30-day Age mode prunes old unpinned while keeping old pinned + recent
+        let Reply::Items { items, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|i| i.id == old_pinned_id));
+        assert!(items.iter().any(|i| i.id == recent_id));
+
+        // Age 90d keeps a 45-day-old clip, then changing to 7d prunes it immediately
+        let Reply::Pushed { id: Some(mid_id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("45 days old".into()),
+            html: None,
+            image_path: None,
+            source_app: "notes".into(),
+            sensitive: false,
+        }) else { panic!() };
+        if let Some(it) = st.items.iter_mut().find(|i| i.id == mid_id) {
+            it.used_at = now.saturating_sub(45 * 86_400);
+        }
+        let mut s90 = st.settings.clone();
+        s90.max_age_days = 90;
+        st.handle(Request::UpdateSettings { settings: s90 });
+        assert!(st.items.iter().any(|i| i.id == mid_id));
+
+        let mut s7 = st.settings.clone();
+        s7.max_age_days = 7;
+        st.handle(Request::UpdateSettings { settings: s7 });
+        assert!(!st.items.iter().any(|i| i.id == mid_id));
+
+        // Switching to Count disables age-based deletion
+        let Reply::Pushed { id: Some(very_old_id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("very old".into()),
+            html: None,
+            image_path: None,
+            source_app: "notes".into(),
+            sensitive: false,
+        }) else { panic!() };
+        if let Some(it) = st.items.iter_mut().find(|i| i.id == very_old_id) {
+            it.used_at = now.saturating_sub(120 * 86_400);
+        }
+        let mut s_count = st.settings.clone();
+        s_count.retention_mode = RetentionMode::Count;
+        s_count.max_items = 50;
+        st.handle(Request::UpdateSettings { settings: s_count });
+        let Reply::Items { items, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+        assert!(items.iter().any(|i| i.id == very_old_id));
     }
 }

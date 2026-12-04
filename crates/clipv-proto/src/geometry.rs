@@ -72,19 +72,25 @@ pub fn compute_popup_pos(
     let local_y = anchor.y - anchor.mon_y;
 
     let (x, y) = if anchor.source == AnchorSource::Pointer && mode != AnchorMode::Center {
-        let gap = 14;
+        let gap = 16;
         let x = if local_x + gap + panel_w + margin <= mon_w {
             local_x + gap
         } else {
             local_x - panel_w - gap
         };
-        // Align top of card near cursor eye-level and clamp smoothly; never jump 640px above cursor.
-        let y = local_y - 24;
+        // When pointer is in the bottom input-box zone, open cleanly above the box
+        // instead of burying it; otherwise align eye-level beside cursor.
+        let above_y = local_y - panel_h - 42;
+        let y = if local_y > mon_h - 300 && above_y >= margin {
+            above_y
+        } else {
+            local_y - 24
+        };
         (x, y)
     } else {
         // Caret: prefer just below typed line, then cleanly above, then beside if mid-screen.
-        let below_y = local_y + 10;
-        let above_y = local_y - panel_h - 28;
+        let below_y = local_y + 14;
+        let above_y = local_y - panel_h - 42;
         if below_y + panel_h + margin <= mon_h {
             (local_x, below_y)
         } else if above_y >= margin {
@@ -123,36 +129,37 @@ mod tests {
     #[test]
     fn clamps_all_four_edges_and_multi_monitor() {
         let (pw, ph, m) = (448, 626, 14);
-        // Pointer normal: opens 14px beside cursor at eye-level (local_y - 24)
+        // Pointer normal: opens 16px beside cursor at eye-level (local_y - 24)
         assert_eq!(
             compute_popup_pos(anchor(100, 100, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (114, 76)
+            (116, 76)
         );
         // Pointer near right edge: flips left of cursor
         assert_eq!(
             compute_popup_pos(anchor(1850, 100, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (1850 - 448 - 14, 76)
+            (1850 - 448 - 16, 76)
         );
-        // Pointer near bottom edge: clamps smoothly to bottom margin (no 640px upward jump)
+        // Pointer in bottom input-box zone (1080 height): opens cleanly above cursor/textbox
         assert_eq!(
             compute_popup_pos(anchor(500, 1000, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (514, 1080 - 626 - 14)
+            (516, 1000 - 626 - 42)
         );
-        // Pointer near lower-middle on 1662-tall work area: stays eye-level (local_y - 24 = 994)
-        // or clamps smoothly at max_y = 1022 without jumping 640px upward
-        let mut tall = anchor(500, 1050, 0, 32, AnchorSource::Pointer);
+        // Pointer in bottom input-box zone (1662-tall work area, e.g. Antigravity composer at y=1520)
+        let mut tall = anchor(1300, 1520, 0, 32, AnchorSource::Pointer);
         tall.mon_w = 3072;
         tall.mon_h = 1662;
-        assert_eq!(compute_popup_pos(tall, AnchorMode::Smart, pw, ph, m), (514, 994));
-        tall.y = 1090;
         assert_eq!(
             compute_popup_pos(tall, AnchorMode::Smart, pw, ph, m),
-            (514, 1662 - 626 - 14)
+            (1316, (1520 - 32) - 626 - 42)
         );
-        // Caret near bottom: flips 28px above caret line
+        // Mid-lower pointer (outside bottom 300px zone): stays smoothly at eye-level (994)
+        tall.x = 500;
+        tall.y = 1050;
+        assert_eq!(compute_popup_pos(tall, AnchorMode::Smart, pw, ph, m), (516, 994));
+        // Caret near bottom: flips 42px above caret line
         assert_eq!(
             compute_popup_pos(anchor(500, 1000, 0, 0, AnchorSource::Caret), AnchorMode::Smart, pw, ph, m),
-            (500, 1000 - 626 - 28)
+            (500, 1000 - 626 - 42)
         );
         // Caret in vertical middle of 900px-tall screen: places beside caret rather than covering line
         let mut short = anchor(300, 450, 0, 0, AnchorSource::Caret);
@@ -164,7 +171,7 @@ mod tests {
         // Second monitor offset (mon_x = 1920)
         assert_eq!(
             compute_popup_pos(anchor(2020, 100, 1920, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (114, 76)
+            (116, 76)
         );
         // Center mode
         assert_eq!(

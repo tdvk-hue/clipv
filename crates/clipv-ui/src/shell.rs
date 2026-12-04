@@ -196,7 +196,7 @@ impl GlassTracker {
     }
 
     fn current_rects(&self) -> Vec<(f64, f64, f64, f64, f64, f64)> {
-        if !self.pane.is_visible() || self.pane.opacity() < 0.01 {
+        if !self.pane.is_visible() || self.pane.opacity() < 0.5 {
             return Vec::new();
         }
         let Some(b) = self.pane.compute_bounds(&self.window) else {
@@ -209,7 +209,7 @@ impl GlassTracker {
             b.width() as f64,
             b.height() as f64,
             self.radius,
-            self.pane.opacity(),
+            1.0,
         )]
     }
 

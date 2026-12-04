@@ -168,7 +168,6 @@ struct ClipVApp {
     just_dragged: Cell<bool>,
     pending_pointer_snap: Cell<bool>,
     motion_fallback_timer: RefCell<Option<glib::SourceId>>,
-    fade_tick: RefCell<Option<gtk::TickCallbackId>>,
     subview_cleanup_timer: RefCell<Option<glib::SourceId>>,
     rendered_count: Cell<usize>,
     cache_gen: Cell<u64>,
@@ -261,7 +260,6 @@ impl ClipVApp {
             just_dragged: Cell::new(false),
             pending_pointer_snap: Cell::new(false),
             motion_fallback_timer: RefCell::new(None),
-            fade_tick: RefCell::new(None),
             subview_cleanup_timer: RefCell::new(None),
             rendered_count: Cell::new(0),
             cache_gen: Cell::new(0),
@@ -865,47 +863,6 @@ impl ClipVApp {
         }
     }
 
-    fn cancel_fade_tick(&self) {
-        if let Some(id) = self.fade_tick.borrow_mut().take() {
-            id.remove();
-        }
-    }
-
-    fn animate_panel_in(self: &Rc<Self>) {
-        self.cancel_fade_tick();
-        self.chrome.panel.set_opacity(0.0);
-        let weak = Rc::downgrade(self);
-        let start_us = Cell::new(None::<i64>);
-        let id = self.chrome.panel.add_tick_callback(move |panel, clock| {
-            let Some(me) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if !me.shown.get() || me.pending_pointer_snap.get() {
-                *me.fade_tick.borrow_mut() = None;
-                return glib::ControlFlow::Break;
-            }
-            let now = clock.frame_time();
-            let t0 = match start_us.get() {
-                Some(t) => t,
-                None => {
-                    start_us.set(Some(now));
-                    now
-                }
-            };
-            let t = ((now - t0).max(0) as f64 / 110_000.0).min(1.0);
-            let eased = 1.0 - (1.0 - t).powi(3);
-            panel.set_opacity(eased);
-            if t >= 1.0 {
-                panel.set_opacity(1.0);
-                *me.fade_tick.borrow_mut() = None;
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
-            }
-        });
-        *self.fade_tick.borrow_mut() = Some(id);
-    }
-
     fn apply_pointer_snap(self: &Rc<Self>, sx: f64, sy: f64) {
         self.pending_pointer_snap.set(false);
         self.cancel_motion_fallback_timer();
@@ -921,7 +878,7 @@ impl ClipVApp {
         };
         let (nx, ny) = compute_popup_pos(ptr_anchor, AnchorMode::Pointer, PANEL_W, PANEL_H, MARGIN);
         self.move_panel(nx as f64, ny as f64);
-        self.animate_panel_in();
+        self.chrome.panel.set_opacity(1.0);
         if self.settings.borrow().glass_enabled {
             self.glass.refresh();
         }
@@ -989,13 +946,13 @@ impl ClipVApp {
             }
             self.panel_pos.set((px as f64, py as f64));
             self.overlay.queue_allocate();
+            self.chrome.panel.set_opacity(1.0);
             self.pending_pointer_snap.set(false);
 
             self.shown.set(true);
             self.was_active.set(false);
             self.win.maximize();
             self.win.present();
-            self.animate_panel_in();
             if self.settings.borrow().glass_enabled {
                 self.glass.start();
             } else {
@@ -1052,7 +1009,7 @@ impl ClipVApp {
                 *me.motion_fallback_timer.borrow_mut() = None;
                 if me.shown.get() && me.pending_pointer_snap.get() {
                     me.pending_pointer_snap.set(false);
-                    me.animate_panel_in();
+                    me.chrome.panel.set_opacity(1.0);
                     if me.settings.borrow().glass_enabled {
                         me.glass.refresh();
                     }
@@ -1065,7 +1022,6 @@ impl ClipVApp {
     fn hide(&self) {
         self.pending_pointer_snap.set(false);
         self.cancel_motion_fallback_timer();
-        self.cancel_fade_tick();
         self.cancel_subview_cleanup();
         self.chrome.panel.set_opacity(1.0);
         self.shown.set(false);
@@ -1295,12 +1251,15 @@ impl ClipVApp {
 
         let flow = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
-            .max_children_per_line(8)
-            .min_children_per_line(8)
-            .row_spacing(6)
-            .column_spacing(6)
+            .max_children_per_line(7)
+            .min_children_per_line(7)
+            .row_spacing(5)
+            .column_spacing(5)
             .homogeneous(true)
+            .halign(gtk::Align::Fill)
+            .hexpand(true)
             .build();
+        flow.add_css_class("emoji-grid");
         for (idx, ent) in entries.iter().enumerate() {
             let btn = gtk::Button::with_label(ent.glyph);
             btn.add_css_class("emoji-tile");
@@ -1394,7 +1353,7 @@ impl ClipVApp {
 
     fn move_selection(self: &Rc<Self>, delta: isize) {
         if self.mode.get() == ViewMode::Emoji {
-            self.move_emoji(delta * 8);
+            self.move_emoji(delta * 7);
             return;
         }
         let len = self.items.borrow().len();
@@ -1638,6 +1597,7 @@ fn attach_drag_handlers(me: &Rc<ClipVApp>, widget: &impl IsA<gtk::Widget>) {
 fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 7);
     panel.add_css_class("clipv-panel");
+    panel.set_overflow(gtk::Overflow::Hidden);
 
     // Top drag handle bar
     let drag_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -1758,6 +1718,7 @@ fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .build();
+    scroller.set_overflow(gtk::Overflow::Hidden);
     scroller.set_child(Some(&list_box));
     body_stack.add_named(&scroller, Some("list"));
     body_stack.set_visible_child_name("list");
@@ -1957,12 +1918,15 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
 
         let flow = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
-            .max_children_per_line(8)
-            .min_children_per_line(8)
-            .row_spacing(6)
-            .column_spacing(6)
+            .max_children_per_line(7)
+            .min_children_per_line(7)
+            .row_spacing(5)
+            .column_spacing(5)
             .homogeneous(true)
+            .halign(gtk::Align::Fill)
+            .hexpand(true)
             .build();
+        flow.add_css_class("emoji-grid");
         for (idx, ent) in emoji::ENTRIES.iter().take(64).enumerate() {
             let btn = gtk::Button::with_label(ent.glyph);
             btn.add_css_class("emoji-tile");

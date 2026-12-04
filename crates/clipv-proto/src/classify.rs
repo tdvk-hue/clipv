@@ -426,7 +426,11 @@ pub fn detect_code(input: &str) -> Option<ClipKind> {
     if score(&["const ", "function ", "export ", "import ", "=> ", "interface ", "async "]) >= 2 {
         return Some(ClipKind::Code { language: "JS/TS".into(), lines });
     }
-    if score(&["SELECT ", "select ", "FROM ", "from ", "WHERE ", "INSERT INTO", "CREATE TABLE"]) >= 2 {
+    // Lowercase "select … from" is common in ordinary sentences, so lowercase
+    // SQL needs a third keyword before it counts as code.
+    if score(&["SELECT ", "FROM ", "WHERE ", "INSERT INTO", "CREATE TABLE"]) >= 2
+        || score(&["select ", "from ", "where ", "join ", "group by ", "order by ", "insert into", "create table"]) >= 3
+    {
         return Some(ClipKind::Code { language: "SQL".into(), lines });
     }
     if score(&["[package]", "[dependencies]", "edition = "]) >= 2 {
@@ -509,6 +513,15 @@ mod tests {
         assert!(matches!(
             classify_text("text/plain", "Hello world from ClipV").0,
             ClipKind::Text { words: 4, .. }
+        ));
+        // Ordinary prose that happens to contain "select" and "from" stays text
+        assert!(matches!(
+            classify_text("text/plain", "Please select one from the list.\nThanks!").0,
+            ClipKind::Text { .. }
+        ));
+        assert!(matches!(
+            classify_text("text/plain", "select id, name\nfrom users\nwhere id = 1").0,
+            ClipKind::Code { ref language, .. } if language == "SQL"
         ));
     }
 

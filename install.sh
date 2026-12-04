@@ -101,15 +101,30 @@ esac
 # on next login once native clipv-toggle-shortcut loads in GNOME Shell.
 KB="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clipv/"
 KBS="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
-dconf write "${KB}name" "'ClipV'"
-dconf write "${KB}command" "'$BIN_DIR/clipv-ui'"
-dconf write "${KB}binding" "'<Super>v'"
 LIST=$(dconf read "$KBS" 2>/dev/null || echo "")
+if gnome-extensions info "$UUID" 2>/dev/null | grep -q "ACTIVE"; then
+    EXT_ACTIVE=1
+else
+    EXT_ACTIVE=0
+fi
 case "$LIST" in
-    *"$KB"*) ;;
-    ""|"@as []") dconf write "$KBS" "['$KB']" ;;
-    *) dconf write "$KBS" "${LIST%]}, '$KB']" ;;
+    *"$KB"*) HAVE_FALLBACK=1 ;;
+    *) HAVE_FALLBACK=0 ;;
 esac
+# Once the extension is running and has already taken over Super+V (it removes
+# the fallback itself at login), re-adding the fallback would bind the key twice.
+if [ "$EXT_ACTIVE" = "1" ] && [ "$HAVE_FALLBACK" = "0" ]; then
+    echo "Super+V is already handled by the running ClipV extension"
+else
+    dconf write "${KB}name" "'ClipV'"
+    dconf write "${KB}command" "'$BIN_DIR/clipv-ui'"
+    dconf write "${KB}binding" "'<Super>v'"
+    case "$LIST" in
+        *"$KB"*) ;;
+        ""|"@as []") dconf write "$KBS" "['$KB']" ;;
+        *) dconf write "$KBS" "${LIST%]}, '$KB']" ;;
+    esac
+fi
 
 if ! gnome-extensions enable "$UUID" 2>/dev/null; then
     current=$(gsettings get org.gnome.shell enabled-extensions)
@@ -126,6 +141,14 @@ systemctl --user enable clipvd.service >/dev/null 2>&1
 systemctl --user restart clipvd.service
 
 pkill -x clipv-ui 2>/dev/null && sleep 0.4 || true
+# When run from a shell without the desktop session's variables (ssh, an AI
+# agent), borrow them from the user session so the popup still gets prewarmed.
+if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+    for var in WAYLAND_DISPLAY DISPLAY; do
+        val=$(systemctl --user show-environment 2>/dev/null | sed -n "s/^$var=//p")
+        [ -n "$val" ] && export "$var=$val"
+    done
+fi
 if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
     setsid "$BIN_DIR/clipv-ui" --background >/dev/null 2>&1 < /dev/null &
 fi

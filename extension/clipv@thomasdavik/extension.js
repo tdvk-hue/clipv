@@ -19,6 +19,8 @@ const SCHEMA = 'org.gnome.shell.extensions.clipv';
 const PREWARM_DELAY_S = 2;
 const CARET_STALE_US = 8_000_000;
 
+const MAX_TEXT_CHARS = 4_000_000;
+
 const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp'];
 const TERMINAL_MARKERS = [
     'ptyxis', 'gnome-terminal', 'kgx', 'console', 'alacritty',
@@ -198,6 +200,10 @@ export default class ClipVBridge extends Extension {
         this._glass?.destroy();
         this._glass = null;
         this._settings = null;
+        this._lastFocusWin = null;
+        this._caretWin = null;
+        this._lastCaret = null;
+        this._uiOwner = null;
         if (this._nameId) {
             Gio.bus_unown_name(this._nameId);
             this._nameId = 0;
@@ -520,30 +526,13 @@ export default class ClipVBridge extends Extension {
         const sourceApp = Shell.WindowTracker.get_default().focus_app?.get_id() ?? '';
 
         const imgMime = IMAGE_MIMES.find(m => mimes.includes(m));
-        if (imgMime) {
-            clipboard.get_content(St.ClipboardType.CLIPBOARD, imgMime, (_cb, bytes) => {
-                if (!bytes)
-                    return;
-                const data = bytes.get_data();
-                if (!data || data.length === 0)
-                    return;
-                const tmpPath = GLib.build_filenamev([
-                    this._incomingDir,
-                    `${Date.now()}-${++this._seq}.bin`,
-                ]);
-                try {
-                    GLib.file_set_contents(tmpPath, data);
-                    this._pushToDaemon({
-                        op: 'push_clip',
-                        mime: imgMime,
-                        image_path: tmpPath,
-                        source_app: sourceApp,
-                        sensitive: false,
-                    });
-                } catch (e) {
-                    console.warn(`ClipV: write incoming image failed: ${e.message}`);
-                }
-            });
+        const hasPlainText = mimes.some(m => m.startsWith('text/plain') || m === 'UTF8_STRING' || m === 'STRING');
+
+        // Spreadsheets and some editors offer a picture *and* the text of what
+        // was copied. The text is what people expect back, so a real image is
+        // only captured when no plain text is offered.
+        if (imgMime && !hasPlainText) {
+            this._captureImage(clipboard, imgMime, sourceApp);
             return;
         }
 
@@ -564,10 +553,15 @@ export default class ClipVBridge extends Extension {
             return;
         }
 
-        if (mimes.some(m => m.startsWith('text/plain') || m === 'UTF8_STRING' || m === 'STRING')) {
+        if (hasPlainText) {
             const hasHtml = mimes.includes('text/html');
             clipboard.get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
-                if (!text)
+                if (!text || text.trim().length === 0) {
+                    if (imgMime)
+                        this._captureImage(clipboard, imgMime, sourceApp);
+                    return;
+                }
+                if (text.length > MAX_TEXT_CHARS)
                     return;
                 if (!hasHtml) {
                     this._pushToDaemon({
@@ -594,6 +588,33 @@ export default class ClipVBridge extends Extension {
         }
     }
 
+    _captureImage(clipboard, imgMime, sourceApp) {
+        clipboard.get_content(St.ClipboardType.CLIPBOARD, imgMime, (_cb, bytes) => {
+            if (!bytes)
+                return;
+            const data = bytes.get_data();
+            if (!data || data.length === 0)
+                return;
+            const tmpPath = GLib.build_filenamev([
+                this._incomingDir,
+                `${Date.now()}-${++this._seq}.bin`,
+            ]);
+            try {
+                GLib.mkdir_with_parents(this._incomingDir, 0o700);
+                GLib.file_set_contents(tmpPath, data);
+                this._pushToDaemon({
+                    op: 'push_clip',
+                    mime: imgMime,
+                    image_path: tmpPath,
+                    source_app: sourceApp,
+                    sensitive: false,
+                }, tmpPath);
+            } catch (e) {
+                console.warn(`ClipV: write incoming image failed: ${e.message}`);
+            }
+        });
+    }
+
     _decodeHtml(data) {
         if (!data || data.length === 0 || data.length > 512 * 1024)
             return null;
@@ -614,7 +635,13 @@ export default class ClipVBridge extends Extension {
         }
     }
 
-    _pushToDaemon(payload) {
+    // `tmpPath` is the temporary image file to remove when the daemon cannot
+    // be reached, so captures never pile up in the RAM-backed runtime dir.
+    _pushToDaemon(payload, tmpPath = null) {
+        const dropTmp = () => {
+            if (tmpPath)
+                GLib.unlink(tmpPath);
+        };
         try {
             const client = new Gio.SocketClient();
             const addr = Gio.UnixSocketAddress.new(this._sockPath);
@@ -626,8 +653,12 @@ export default class ClipVBridge extends Extension {
                     out.write_all(bytes, null);
                     out.flush(null);
                     conn.close(null);
-                } catch { /* daemon not running yet */ }
+                } catch {
+                    dropTmp(); // daemon not running yet
+                }
             });
-        } catch { /* ignore */ }
+        } catch {
+            dropTmp();
+        }
     }
 }

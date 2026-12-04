@@ -30,6 +30,16 @@ pub fn config_dir() -> PathBuf {
 }
 
 const SAFETY_CAP_UNPINNED: usize = 5000;
+/// Text clips larger than this are not recorded (keeps the vault and UI fast).
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTML_BYTES: usize = 512 * 1024;
+/// `List` replies carry at most this much text per item; `GetItem` returns everything.
+const LIST_TEXT_BYTES: usize = 4096;
+/// Decrypted images in the RAM-backed runtime dir are capped so weeks of
+/// screenshots cannot pile up in memory.
+const OUTGOING_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const OUTGOING_KEEP_NEWEST: usize = 4;
+const DECRYPTED_EXTS: [&str; 5] = [".png", ".jpg", ".webp", ".gif", ".bmp"];
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -40,6 +50,44 @@ fn now_secs() -> u64 {
 
 fn normalize_fold(s: &str) -> String {
     s.nfkc().flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Moves a vault that cannot be opened out of the way (never deletes it) so
+/// history can be saved again instead of silently living in RAM forever.
+fn quarantine_vault(data_dir: &std::path::Path) -> bool {
+    let from = data_dir.join("vault.enc");
+    let to = data_dir.join(format!("vault.unreadable-{}.enc", now_secs()));
+    fs::rename(from, to).is_ok()
+}
+
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Lightweight copy for list replies: long text is cut and rich HTML is
+/// reduced to an empty "has formatting" marker.
+fn list_view(item: &ClipItem) -> ClipItem {
+    ClipItem {
+        id: item.id,
+        hash: item.hash.clone(),
+        kind: item.kind.clone(),
+        text: truncate_at_char_boundary(&item.text, LIST_TEXT_BYTES).to_string(),
+        preview: item.preview.clone(),
+        html: item.html.as_ref().map(|_| String::new()),
+        mime: item.mime.clone(),
+        source_app: item.source_app.clone(),
+        created_at: item.created_at,
+        used_at: item.used_at,
+        pinned: item.pinned,
+        tag: item.tag,
+    }
 }
 
 pub struct State {
@@ -69,9 +117,15 @@ impl State {
         let _ = fs::create_dir_all(&config_dir);
         let _ = fs::create_dir_all(runtime_dir.join("outgoing"));
         let _ = fs::create_dir_all(runtime_dir.join("incoming"));
+        // Leftover capture files from a previous run are never picked up again.
+        if let Ok(entries) = fs::read_dir(runtime_dir.join("incoming")) {
+            for ent in entries.flatten() {
+                let _ = fs::remove_file(ent.path());
+            }
+        }
 
         let settings = load_settings(&config_dir);
-        let (key, keyring_status) = match keyring::get_or_create() {
+        let (key, mut keyring_status) = match keyring::get_or_create() {
             KeyState::Ready(k) => (Some(k), "ready (unlocked)".to_string()),
             KeyState::Locked => (None, "locked (RAM-only until unlocked)".to_string()),
             KeyState::Unavailable(msg) => (None, format!("unavailable: {msg}")),
@@ -91,7 +145,12 @@ impl State {
                     vault_loaded = true;
                 }
                 Loaded::Unreadable => {
-                    vault_loaded = false;
+                    vault_loaded = quarantine_vault(&data_dir);
+                    keyring_status = if vault_loaded {
+                        "ready (old vault was unreadable and set aside; started fresh)".to_string()
+                    } else {
+                        "ready, but vault is unreadable (history is NOT being saved)".to_string()
+                    };
                 }
             }
         }
@@ -213,12 +272,16 @@ impl State {
                 self.vault_loaded = true;
             }
             Loaded::Unreadable => {
-                self.vault_loaded = false;
+                self.vault_loaded = quarantine_vault(&self.data_dir);
             }
         }
 
         self.key = Some(k);
-        self.keyring_status = "ready (unlocked)".into();
+        self.keyring_status = if self.vault_loaded {
+            "ready (unlocked)".into()
+        } else {
+            "ready, but vault is unreadable (history is NOT being saved)".into()
+        };
         if self.vault_loaded {
             self.enforce_retention();
             self.gc_blobs();
@@ -227,7 +290,8 @@ impl State {
     }
 
     fn try_refresh_key(&mut self) {
-        if self.key.is_some() {
+        // Unit tests must never talk to the real desktop keyring.
+        if self.key.is_some() || cfg!(test) {
             return;
         }
         if let KeyState::Ready(k) = keyring::get_or_create() {
@@ -262,8 +326,9 @@ impl State {
             for ent in entries.flatten() {
                 let name = ent.file_name();
                 let name = name.to_string_lossy();
-                if let Some(stem) = [".png", ".jpg", ".webp", ".gif", ".bmp", ".img"]
+                if let Some(stem) = DECRYPTED_EXTS
                     .iter()
+                    .chain([".img", ".tmp"].iter())
                     .find_map(|ext| name.strip_suffix(ext))
                 {
                     if !live.contains(stem) {
@@ -414,9 +479,12 @@ impl State {
             return Reply::Pushed { id: None, ignored: true };
         };
 
-        if should_ignore_clip(&self.settings, &mime, Some(&raw_text), &source_app, sensitive, None) {
+        if raw_text.len() > MAX_TEXT_BYTES
+            || should_ignore_clip(&self.settings, &mime, Some(&raw_text), &source_app, sensitive, None)
+        {
             return Reply::Pushed { id: None, ignored: true };
         }
+        let html = html.filter(|h| !h.trim().is_empty() && h.len() <= MAX_HTML_BYTES);
 
         let hash = sha256_hex(raw_text.as_bytes());
         let now = now_secs();
@@ -477,6 +545,7 @@ impl State {
             let enc_path = self.data_dir.join("blobs").join(format!("{blob_id}.enc"));
             if let Some(bytes) = store::load_blob(&enc_path, k) {
                 if store::write_private(&out_path, &bytes).is_ok() {
+                    self.trim_outgoing_cache();
                     return Some(out_path.to_string_lossy().into_owned());
                 }
             }
@@ -486,6 +555,39 @@ impl State {
             return Some(fallback.to_string_lossy().into_owned());
         }
         None
+    }
+
+    /// Drops the oldest decrypted image copies once the cache exceeds its
+    /// budget. Encrypted originals are untouched; copies are re-created on
+    /// demand. RAM-only `.img` captures (keyring locked) are never evicted.
+    fn trim_outgoing_cache(&self) {
+        let Ok(entries) = fs::read_dir(self.runtime_dir.join("outgoing")) else { return };
+        let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+            .flatten()
+            .filter(|ent| {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                DECRYPTED_EXTS.iter().any(|ext| name.ends_with(ext))
+            })
+            .filter_map(|ent| {
+                let meta = ent.metadata().ok()?;
+                Some((meta.modified().ok()?, meta.len(), ent.path()))
+            })
+            .collect();
+        let mut total: u64 = files.iter().map(|f| f.1).sum();
+        if total <= OUTGOING_CACHE_BYTES {
+            return;
+        }
+        files.sort_by_key(|f| f.0);
+        let evictable = files.len().saturating_sub(OUTGOING_KEEP_NEWEST);
+        for (_, len, path) in files.into_iter().take(evictable) {
+            if total <= OUTGOING_CACHE_BYTES {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
     }
 
     fn matches_filter(item: &ClipItem, filter: FilterKind) -> bool {
@@ -565,12 +667,24 @@ impl State {
             }
             Request::GetSettings => Reply::Settings(self.settings.clone()),
             Request::UpdateSettings { settings } => {
+                let mut settings = settings;
+                settings.max_age_days = settings.max_age_days.clamp(1, 3650);
+                settings.max_items = settings.max_items.max(10);
+                settings.panel_opacity = if settings.panel_opacity.is_finite() {
+                    settings.panel_opacity.clamp(0.3, 1.0)
+                } else {
+                    AppSettings::default().panel_opacity
+                };
+                if settings == self.settings {
+                    return Reply::Settings(settings);
+                }
                 self.settings = settings;
                 save_settings(&self.config_dir, &self.settings);
+                // Only rewrite the vault when the new limits actually removed clips.
                 if self.enforce_retention() {
                     self.revision += 1;
+                    self.persist();
                 }
-                self.persist();
                 Reply::Settings(self.settings.clone())
             }
             Request::PushClip { mime, text, html, image_path, source_app, sensitive } => {
@@ -597,7 +711,7 @@ impl State {
                 }
 
                 let limit = limit.clamp(1, 1000);
-                let items: Vec<ClipItem> = scored.into_iter().take(limit).map(|x| x.3.clone()).collect();
+                let items: Vec<ClipItem> = scored.into_iter().take(limit).map(|x| list_view(x.3)).collect();
                 let pinned_total = self.items.iter().filter(|i| i.pinned).count();
                 Reply::Items {
                     items,
@@ -929,6 +1043,101 @@ mod tests {
         st.handle(Request::Delete { id: img_id });
         assert!(!out_path.exists());
         assert!(!enc_blob.exists());
+    }
+
+    #[test]
+    fn list_is_lightweight_but_get_item_returns_everything() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let long = "æøå ".repeat(5000);
+        let Reply::Pushed { id: Some(id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some(long.clone()),
+            html: Some("<b>rich</b>".into()),
+            image_path: None,
+            source_app: "browser".into(),
+            sensitive: false,
+        }) else { panic!() };
+
+        let Reply::Items { items, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 10,
+        }) else { panic!() };
+        assert!(items[0].text.len() <= LIST_TEXT_BYTES);
+        assert!(long.starts_with(&items[0].text));
+        assert_eq!(items[0].html.as_deref(), Some(""));
+
+        let Reply::Item { item, .. } = st.handle(Request::GetItem { id }) else { panic!() };
+        assert_eq!(item.text, long);
+        assert_eq!(item.html.as_deref(), Some("<b>rich</b>"));
+
+        // Oversized text is skipped instead of bloating the vault
+        let Reply::Pushed { ignored, .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("x".repeat(MAX_TEXT_BYTES + 1)),
+            html: None,
+            image_path: None,
+            source_app: "browser".into(),
+            sensitive: false,
+        }) else { panic!() };
+        assert!(ignored);
+    }
+
+    #[test]
+    fn unreadable_vault_is_set_aside_not_overwritten_or_lost() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("vault.enc"), b"CLPVgarbage that will not decrypt").unwrap();
+
+        let mut st = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
+        st.unlock_with_key(Key::random());
+        st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("saved after recovery".into()),
+            html: None,
+            image_path: None,
+            source_app: "notes".into(),
+            sensitive: false,
+        });
+
+        let names: Vec<String> = fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("vault.unreadable-")));
+        // A fresh, readable vault is being written again
+        assert!(names.iter().any(|n| n == "vault.enc"));
+        let kept = fs::read(d.path().join(names.iter().find(|n| n.starts_with("vault.unreadable-")).unwrap())).unwrap();
+        assert_eq!(kept, b"CLPVgarbage that will not decrypt");
+    }
+
+    #[test]
+    fn decrypted_image_cache_is_bounded() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let out = r.path().join("outgoing");
+        let chunk = vec![0u8; 12 * 1024 * 1024];
+        for i in 0..8 {
+            fs::write(out.join(format!("img{i}.png")), &chunk).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        fs::write(out.join("locked-capture.img"), b"only copy").unwrap();
+        st.trim_outgoing_cache();
+
+        let total: u64 = fs::read_dir(&out).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum();
+        assert!(total <= OUTGOING_CACHE_BYTES + 16);
+        assert!(!out.join("img0.png").exists());
+        assert!(out.join("img7.png").exists());
+        assert!(out.join("locked-capture.img").exists());
     }
 
     #[test]

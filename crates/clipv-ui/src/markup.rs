@@ -243,9 +243,9 @@ mod tests {
 
     #[test]
     fn highlights_search_tokens_safely() {
-        let m = highlight_query_pango("Sync Felles & Hjemmekino", "felles hjemme", true);
-        assert!(m.contains("Felles"));
-        assert!(m.contains("Hjemme"));
+        let m = highlight_query_pango("Sync Docs & Release Notes", "docs release", true);
+        assert!(m.contains("Docs"));
+        assert!(m.contains("Release"));
         assert!(m.contains("&amp;"));
         assert!(m.contains("background='#2563EB'"));
     }

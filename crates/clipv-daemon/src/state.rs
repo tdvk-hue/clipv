@@ -44,6 +44,7 @@ pub struct State {
     config_dir: PathBuf,
     runtime_dir: PathBuf,
     key: Option<Key>,
+    vault_loaded: bool,
     keyring_status: String,
     next_id: u64,
     items: Vec<ClipItem>,
@@ -71,13 +72,20 @@ impl State {
 
         let mut next_id = 1;
         let mut items = Vec::new();
+        let mut vault_loaded = false;
         if let Some(k) = &key {
             match store::load_vault(&data_dir.join("vault.enc"), k) {
                 Loaded::Ok(snap) => {
                     next_id = snap.next_id.max(1);
                     items = snap.items;
+                    vault_loaded = true;
                 }
-                Loaded::Missing | Loaded::Unreadable => {}
+                Loaded::Missing => {
+                    vault_loaded = true;
+                }
+                Loaded::Unreadable => {
+                    vault_loaded = false;
+                }
             }
         }
 
@@ -86,12 +94,15 @@ impl State {
             config_dir,
             runtime_dir,
             key,
+            vault_loaded,
             keyring_status,
             next_id,
             items,
             settings,
         };
-        st.gc_blobs();
+        if st.key.is_some() && st.vault_loaded {
+            st.gc_blobs();
+        }
         st
     }
 
@@ -105,11 +116,13 @@ impl State {
         let _ = fs::create_dir_all(data_dir.join("blobs"));
         let _ = fs::create_dir_all(&config_dir);
         let _ = fs::create_dir_all(runtime_dir.join("outgoing"));
+        let _ = fs::create_dir_all(runtime_dir.join("incoming"));
         Self {
             data_dir,
             config_dir,
             runtime_dir,
             key: Some(key),
+            vault_loaded: true,
             keyring_status: "ready (test)".into(),
             next_id: 1,
             items: Vec::new(),
@@ -117,7 +130,33 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub fn new_locked_for_test(
+        data_dir: PathBuf,
+        config_dir: PathBuf,
+        runtime_dir: PathBuf,
+    ) -> Self {
+        let _ = fs::create_dir_all(data_dir.join("blobs"));
+        let _ = fs::create_dir_all(&config_dir);
+        let _ = fs::create_dir_all(runtime_dir.join("outgoing"));
+        let _ = fs::create_dir_all(runtime_dir.join("incoming"));
+        Self {
+            data_dir,
+            config_dir,
+            runtime_dir,
+            key: None,
+            vault_loaded: false,
+            keyring_status: "locked (test)".into(),
+            next_id: 1,
+            items: Vec::new(),
+            settings: AppSettings::default(),
+        }
+    }
+
     fn persist(&self) {
+        if !self.vault_loaded {
+            return;
+        }
         let Some(k) = &self.key else { return };
         let snap = VaultSnapshot {
             version: VAULT_VERSION,
@@ -127,23 +166,66 @@ impl State {
         let _ = store::save_vault(&self.data_dir.join("vault.enc"), k, &snap);
     }
 
+    pub(crate) fn unlock_with_key(&mut self, k: Key) {
+        for it in &self.items {
+            if let ClipKind::Image { blob_id, .. } = &it.kind {
+                let fallback = self.runtime_dir.join("outgoing").join(format!("{blob_id}.img"));
+                let blob_path = self.data_dir.join("blobs").join(format!("{blob_id}.enc"));
+                if let Ok(bytes) = fs::read(&fallback) {
+                    if store::save_blob(&blob_path, &k, &bytes).is_ok() {
+                        let _ = fs::remove_file(&fallback);
+                    }
+                }
+            }
+        }
+
+        match store::load_vault(&self.data_dir.join("vault.enc"), &k) {
+            Loaded::Ok(snap) => {
+                let mut merged = snap.items;
+                let mut next_id = snap.next_id.max(1);
+                for mut ram in std::mem::take(&mut self.items).into_iter().rev() {
+                    if let Some(existing) = merged.iter_mut().find(|it| it.hash == ram.hash) {
+                        existing.used_at = existing.used_at.max(ram.used_at);
+                    } else {
+                        ram.id = next_id;
+                        next_id += 1;
+                        merged.insert(0, ram);
+                    }
+                }
+                self.items = merged;
+                self.next_id = next_id;
+                self.vault_loaded = true;
+            }
+            Loaded::Missing => {
+                self.vault_loaded = true;
+            }
+            Loaded::Unreadable => {
+                self.vault_loaded = false;
+            }
+        }
+
+        self.key = Some(k);
+        self.keyring_status = "ready (unlocked)".into();
+        if self.vault_loaded {
+            self.enforce_limit();
+            self.gc_blobs();
+            self.persist();
+        }
+    }
+
     fn try_refresh_key(&mut self) {
         if self.key.is_some() {
             return;
         }
         if let KeyState::Ready(k) = keyring::get_or_create() {
-            self.keyring_status = "ready (unlocked)".into();
-            if self.items.is_empty() {
-                if let Loaded::Ok(snap) = store::load_vault(&self.data_dir.join("vault.enc"), &k) {
-                    self.next_id = snap.next_id.max(1);
-                    self.items = snap.items;
-                }
-            }
-            self.key = Some(k);
+            self.unlock_with_key(k);
         }
     }
 
     fn gc_blobs(&self) {
+        if self.key.is_none() || !self.vault_loaded {
+            return;
+        }
         let live: HashSet<&str> = self
             .items
             .iter()
@@ -157,6 +239,20 @@ impl State {
                 let name = ent.file_name();
                 let name = name.to_string_lossy();
                 if let Some(stem) = name.strip_suffix(".enc") {
+                    if !live.contains(stem) {
+                        let _ = fs::remove_file(ent.path());
+                    }
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.runtime_dir.join("outgoing")) {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if let Some(stem) = [".png", ".jpg", ".webp", ".gif", ".bmp", ".img"]
+                    .iter()
+                    .find_map(|ext| name.strip_suffix(ext))
+                {
                     if !live.contains(stem) {
                         let _ = fs::remove_file(ent.path());
                     }
@@ -207,8 +303,10 @@ impl State {
                 Ok(b) => b,
                 Err(e) => return Reply::Error { message: format!("read image: {e}") },
             };
-            // Remove incoming temp file once read
-            let _ = fs::remove_file(&img_path);
+            // Remove incoming temp file once read (never delete unrelated paths)
+            if std::path::Path::new(&img_path).starts_with(self.runtime_dir.join("incoming")) {
+                let _ = fs::remove_file(&img_path);
+            }
 
             if should_ignore_clip(&self.settings, &mime, None, &source_app, sensitive, Some(bytes.len())) {
                 return Reply::Pushed { id: None, ignored: true };
@@ -219,7 +317,7 @@ impl State {
             if let Some(existing) = self.items.iter_mut().find(|it| it.hash == hash) {
                 existing.used_at = now;
                 if !source_app.is_empty() {
-                    existing.source_app = source_app;
+                    existing.source_app = sanitize_display(&source_app);
                 }
                 let id = existing.id;
                 self.persist();
@@ -489,22 +587,31 @@ impl State {
                 if text.trim().is_empty() {
                     return Reply::Error { message: "empty text".into() };
                 }
+                if !self.items.iter().any(|i| i.id == id) {
+                    return Reply::Error { message: "item not found".into() };
+                }
+                if self.items.iter().any(|i| i.id == id && matches!(i.kind, ClipKind::Image { .. })) {
+                    return Reply::Error { message: "cannot edit image text".into() };
+                }
+                let new_hash = sha256_hex(text.as_bytes());
+                let dup_pinned = self
+                    .items
+                    .iter()
+                    .any(|i| i.id != id && i.hash == new_hash && i.pinned);
+                self.items.retain(|i| i.id == id || i.hash != new_hash);
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-                    if matches!(it.kind, ClipKind::Image { .. }) {
-                        return Reply::Error { message: "cannot edit image text".into() };
-                    }
                     let (kind, preview) = classify_text(&it.mime, &text);
-                    it.hash = sha256_hex(text.as_bytes());
+                    it.hash = new_hash;
                     it.kind = kind;
                     it.preview = preview;
                     it.text = text;
                     it.html = None;
+                    it.pinned |= dup_pinned;
                     it.used_at = now_secs();
-                    self.persist();
-                    Reply::Ack
-                } else {
-                    Reply::Error { message: "item not found".into() }
                 }
+                self.gc_blobs();
+                self.persist();
+                Reply::Ack
             }
             Request::Delete { id } => {
                 let before = self.items.len();
@@ -660,5 +767,101 @@ mod tests {
         let Reply::Item { item, .. } = st.handle(Request::GetItem { id: pin_id }) else { panic!() };
         assert!(item.pinned);
         assert!(matches!(item.kind, ClipKind::Link { ref domain, .. } if domain == "example.com"));
+    }
+
+    #[test]
+    fn locked_startup_preserves_blobs_and_merges_vault_on_unlock() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let key = Key::random();
+
+        // Populate encrypted vault with pinned text + image blob
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::from_bytes(key.bytes()).unwrap());
+        let Reply::Pushed { id: Some(pin_id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("important pinned".into()),
+            html: None,
+            image_path: None,
+            source_app: "notes".into(),
+            sensitive: false,
+        }) else { panic!() };
+        st.handle(Request::TogglePin { id: pin_id });
+
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 10, 0, 0, 0, 10];
+        let img_in = r.path().join("incoming/test.png");
+        fs::write(&img_in, &png).unwrap();
+        let Reply::Pushed { id: Some(img_id), .. } = st.handle(Request::PushClip {
+            mime: "image/png".into(),
+            text: None,
+            html: None,
+            image_path: Some(img_in.to_string_lossy().into_owned()),
+            source_app: "shot".into(),
+            sensitive: false,
+        }) else { panic!() };
+        let img_hash = sha256_hex(&png);
+        let enc_blob = d.path().join("blobs").join(format!("{img_hash}.enc"));
+        assert!(enc_blob.exists());
+        drop(st);
+
+        // Locked startup must NOT delete existing encrypted blobs
+        let mut locked = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
+        locked.gc_blobs();
+        assert!(enc_blob.exists());
+
+        // Capture a clip while locked
+        locked.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("captured while locked".into()),
+            html: None,
+            image_path: None,
+            source_app: "browser".into(),
+            sensitive: false,
+        });
+
+        // Unlocking merges vault items and RAM items with distinct IDs
+        locked.unlock_with_key(Key::from_bytes(key.bytes()).unwrap());
+        let Reply::Items { items, .. } = locked.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+        assert_eq!(items.len(), 3);
+        assert!(items.iter().any(|i| i.text == "important pinned" && i.pinned));
+        assert!(items.iter().any(|i| i.id == img_id));
+        assert!(items.iter().any(|i| i.text == "captured while locked"));
+        let unique_ids: HashSet<u64> = items.iter().map(|i| i.id).collect();
+        assert_eq!(unique_ids.len(), 3);
+    }
+
+    #[test]
+    fn delete_cleans_outgoing_image_file() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 4, 0, 0, 0, 4];
+        let img_in = r.path().join("incoming/pic.png");
+        fs::write(&img_in, &png).unwrap();
+        let Reply::Pushed { id: Some(img_id), .. } = st.handle(Request::PushClip {
+            mime: "image/png".into(),
+            text: None,
+            html: None,
+            image_path: Some(img_in.to_string_lossy().into_owned()),
+            source_app: "shot".into(),
+            sensitive: false,
+        }) else { panic!() };
+
+        let Reply::Item { image_file: Some(out), .. } = st.handle(Request::GetItem { id: img_id }) else { panic!() };
+        let out_path = PathBuf::from(out);
+        let hash = sha256_hex(&png);
+        let enc_blob = d.path().join("blobs").join(format!("{hash}.enc"));
+        assert!(out_path.exists());
+        assert!(enc_blob.exists());
+
+        st.handle(Request::Delete { id: img_id });
+        assert!(!out_path.exists());
+        assert!(!enc_blob.exists());
     }
 }

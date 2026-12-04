@@ -101,12 +101,12 @@ fn run_doctor() {
 fn seed_demo() {
     let mut client = Client::connect().expect("clipvd is not running");
     let samples = [
-        ("text/plain", "Meeting notes: check Stue-PC Hjemmekino update after 19:00 and sync Felles folder.", "obsidian.desktop"),
+        ("text/plain", "Meeting notes: review release checklist at 14:00 and archive docs folder.", "obsidian.desktop"),
         ("text/plain", "https://github.com/boerdereinar/copyous", "google-chrome.desktop"),
         ("text/plain", "#3B82F6", "figma.desktop"),
         ("text/plain", "fn compute_popup_pos(x: i32, y: i32) -> (i32, i32) {\n    (x.clamp(14, 1478), y.clamp(14, 518))\n}", "code.desktop"),
         ("text/plain", "🚀", "gnome-characters.desktop"),
-        ("text/uri-list", "file:///home/thomasdavik/Projects/clipv/README.md", "org.gnome.Nautilus.desktop"),
+        ("text/uri-list", "file:///usr/local/share/clipv/README.md", "org.gnome.Nautilus.desktop"),
     ];
     for (mime, text, app) in samples {
         let _ = client.call(&Request::PushClip {

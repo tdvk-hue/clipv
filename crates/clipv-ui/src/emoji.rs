@@ -95,7 +95,7 @@ pub const ENTRIES: &[EmojiEntry] = &[
     EmojiEntry { glyph: "🔍", name: "Search", keywords: "find magnifier", category: EmojiCategory::Work },
     EmojiEntry { glyph: "💻", name: "Laptop", keywords: "pc computer code", category: EmojiCategory::Work },
     EmojiEntry { glyph: "🖥️", name: "Desktop", keywords: "monitor screen pc", category: EmojiCategory::Work },
-    EmojiEntry { glyph: "📺", name: "TV", keywords: "hjemmekino cinema screen", category: EmojiCategory::Work },
+    EmojiEntry { glyph: "📺", name: "TV", keywords: "cinema tv screen", category: EmojiCategory::Work },
     EmojiEntry { glyph: "🎮", name: "Gamepad", keywords: "game steam play", category: EmojiCategory::Work },
     EmojiEntry { glyph: "🐛", name: "Bug", keywords: "issue error fix", category: EmojiCategory::Work },
     EmojiEntry { glyph: "🦀", name: "Crab", keywords: "rust ferris", category: EmojiCategory::Work },

@@ -426,6 +426,9 @@ export default class ClipVBridge extends Extension {
                 const [ok, contents] = file.load_contents(null);
                 if (ok && contents)
                     clipboard.set_content(St.ClipboardType.CLIPBOARD, mime, GLib.Bytes.new(contents));
+            } else if (mime && mime !== 'text/plain' && !mime.startsWith('text/plain;')) {
+                const bytes = new TextEncoder().encode(contentOrPath);
+                clipboard.set_content(St.ClipboardType.CLIPBOARD, mime, GLib.Bytes.new(bytes));
             } else {
                 clipboard.set_text(St.ClipboardType.CLIPBOARD, contentOrPath);
             }
@@ -498,11 +501,9 @@ export default class ClipVBridge extends Extension {
             const lm = m.toLowerCase();
             return lm.includes('password') || lm.includes('secret');
         });
-        const sourceApp = Shell.WindowTracker.get_default().focus_app?.get_id() ?? '';
-        if (sensitive) {
-            this._pushToDaemon({op: 'push_clip', mime: mimes[0], source_app: sourceApp, sensitive: true});
+        if (sensitive)
             return;
-        }
+        const sourceApp = Shell.WindowTracker.get_default().focus_app?.get_id() ?? '';
 
         const imgMime = IMAGE_MIMES.find(m => mimes.includes(m));
         if (imgMime) {

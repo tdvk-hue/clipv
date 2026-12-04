@@ -33,7 +33,7 @@ ProtectClock=yes
 ProtectHostname=yes
 LimitCORE=0
 MemoryMax=256M
-TasksMax=24
+TasksMax=64
 
 [Install]
 WantedBy=default.target

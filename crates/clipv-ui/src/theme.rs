@@ -111,6 +111,11 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
   background-color: rgba(255, 255, 255, 0.10);
   color: #ffffff;
 }
+.dark-theme button.icon-btn.active {
+  background-color: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
 .dark-theme button.icon-btn.paused {
   background-color: rgba(245, 158, 11, 0.22);
   border-color: rgba(251, 191, 36, 0.45);
@@ -319,6 +324,12 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
   box-shadow: none;
 }
 .light-theme button.icon-btn:hover { background-color: rgba(15, 23, 42, 0.08); color: #0F172A; }
+.light-theme button.icon-btn.active {
+  background-color: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0F172A;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
 .light-theme button.icon-btn.paused {
   background-color: rgba(245, 158, 11, 0.18);
   border-color: rgba(217, 119, 6, 0.42);

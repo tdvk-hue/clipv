@@ -270,6 +270,9 @@ impl ClipVApp {
             let me = Rc::clone(self);
             gs.connect_changed(Some("color-scheme"), move |_, _| {
                 me.refresh_theme();
+                if me.mode.get() == ViewMode::Clipboard && !me.items.borrow().is_empty() {
+                    me.render_cards();
+                }
             });
         }
 
@@ -396,6 +399,11 @@ impl ClipVApp {
                     return glib::Propagation::Stop;
                 }
 
+                if key == gdk::Key::comma && ctrl {
+                    me.open_settings();
+                    return glib::Propagation::Stop;
+                }
+
                 if matches!(mode, ViewMode::Editor(_) | ViewMode::Settings) {
                     return glib::Propagation::Proceed;
                 }
@@ -432,10 +440,6 @@ impl ClipVApp {
                         } else if let Some(id) = me.selected_item_id() {
                             me.paste_by_id(id, shift);
                         }
-                        glib::Propagation::Stop
-                    }
-                    gdk::Key::comma if ctrl => {
-                        me.open_settings();
                         glib::Propagation::Stop
                     }
                     gdk::Key::e | gdk::Key::E if ctrl && mode == ViewMode::Clipboard => {
@@ -500,6 +504,16 @@ impl ClipVApp {
             self.chrome.emoji_mode_btn.add_css_class("active");
             self.chrome.clip_mode_btn.remove_css_class("active");
             self.chrome.search_entry.set_placeholder_text(Some("Search emoji & symbols…"));
+        } else {
+            self.chrome.clip_mode_btn.remove_css_class("active");
+            self.chrome.emoji_mode_btn.remove_css_class("active");
+        }
+        if let Some(btn) = find_named(self.chrome.panel.upcast_ref(), "settings-btn") {
+            if next == ViewMode::Settings {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
         }
 
         self.chrome.search_entry.set_visible(!is_subview);
@@ -559,12 +573,14 @@ impl ClipVApp {
                     if let Ok(mut c) = Client::connect() {
                         let _ = c.call(&Request::ClearUnpinned);
                     }
+                    me3.tex_cache.borrow_mut().clear();
                     me3.reload_items();
                 }),
                 on_wipe_all: Rc::new(move || {
                     if let Ok(mut c) = Client::connect() {
                         let _ = c.call(&Request::WipeAll);
                     }
+                    me4.tex_cache.borrow_mut().clear();
                     me4.reload_items();
                 }),
                 on_toast: Rc::new(move |msg| me5.show_toast(&msg)),
@@ -586,6 +602,10 @@ impl ClipVApp {
         let cb = EditorCallbacks {
             on_back: Rc::new(move || me1.set_mode(ViewMode::Clipboard)),
             on_paste_text: Rc::new(move |cid, txt, save_first| {
+                if txt.trim().is_empty() {
+                    me2.show_toast("Nothing to paste");
+                    return;
+                }
                 if save_first {
                     if let Ok(mut c) = Client::connect() {
                         let _ = c.call(&Request::UpdateText { id: cid, text: txt.clone() });
@@ -594,11 +614,18 @@ impl ClipVApp {
                 me2.paste_raw_text(&txt);
             }),
             on_save_text: Rc::new(move |cid, txt| {
-                if let Ok(mut c) = Client::connect() {
-                    let _ = c.call(&Request::UpdateText { id: cid, text: txt });
+                match Client::connect().and_then(|mut c| c.call(&Request::UpdateText { id: cid, text: txt })) {
+                    Ok(Reply::Ack) => {
+                        me3.set_mode(ViewMode::Clipboard);
+                        me3.show_toast("Saved changes");
+                    }
+                    Ok(Reply::Error { message }) => {
+                        me3.show_toast(&format!("Could not save: {message}"));
+                    }
+                    Ok(_) | Err(_) => {
+                        me3.show_toast("Could not save changes");
+                    }
                 }
-                me3.set_mode(ViewMode::Clipboard);
-                me3.show_toast("Saved changes");
             }),
             on_paste_image: Rc::new(move |cid| me4.paste_by_id(cid, false)),
             on_toast: Rc::new(move |msg| me5.show_toast(&msg)),
@@ -915,8 +942,23 @@ impl ClipVApp {
 
             let click = gtk::GestureClick::new();
             let me = Rc::clone(self);
+            let card_ref = card.clone();
             let item_id = item.id;
-            click.connect_released(move |g, _, _, _| {
+            click.connect_released(move |g, _, x, y| {
+                if x < 0.0 || y < 0.0 || x > card_ref.width() as f64 || y > card_ref.height() as f64 {
+                    return;
+                }
+                let card_w: gtk::Widget = card_ref.clone().upcast();
+                let mut cur = card_ref.pick(x, y, gtk::PickFlags::DEFAULT);
+                while let Some(w) = cur {
+                    if w.is::<gtk::Button>() || w.is::<gtk::MenuButton>() || w.has_css_class("card-actions") {
+                        return;
+                    }
+                    if w == card_w {
+                        break;
+                    }
+                    cur = w.parent();
+                }
                 let shift = g
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
@@ -984,17 +1026,52 @@ impl ClipVApp {
         }
     }
 
+    fn scroll_widget_into_view(&self, widget: &gtk::Widget) {
+        if let Some(b) = widget.compute_bounds(&self.chrome.list_box) {
+            let vadj = self.chrome.scroller.vadjustment();
+            let top = b.y() as f64;
+            let bot = top + b.height() as f64;
+            let page = vadj.page_size();
+            let val = vadj.value();
+            if page <= 0.0 {
+                return;
+            }
+            if top < val {
+                vadj.set_value((top - 4.0).max(0.0));
+            } else if bot > val + page {
+                vadj.set_value((bot - page + 4.0).max(0.0));
+            }
+        }
+    }
+
     fn move_emoji(self: &Rc<Self>, delta: isize) {
         let query = self.chrome.search_entry.text().to_string();
         let len = emoji::filter_entries(&query, self.emoji_cat.get()).len();
         if len == 0 {
             return;
         }
-        let cur = self.emoji_idx.get() as isize;
-        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
-        if next != self.emoji_idx.get() {
+        let cur = self.emoji_idx.get();
+        let next = (cur as isize + delta).clamp(0, len as isize - 1) as usize;
+        if next != cur {
             self.emoji_idx.set(next);
-            self.render_emoji_grid();
+            if let Some(flow) = self
+                .chrome
+                .list_box
+                .first_child()
+                .and_then(|w| w.downcast::<gtk::FlowBox>().ok())
+            {
+                if let Some(old_tile) = flow.child_at_index(cur as i32).and_then(|c| c.child()) {
+                    old_tile.remove_css_class("selected");
+                }
+                if let Some(new_cell) = flow.child_at_index(next as i32) {
+                    if let Some(new_tile) = new_cell.child() {
+                        new_tile.add_css_class("selected");
+                    }
+                    self.scroll_widget_into_view(new_cell.upcast_ref());
+                }
+            } else {
+                self.render_emoji_grid();
+            }
         }
     }
 
@@ -1042,26 +1119,17 @@ impl ClipVApp {
         if len == 0 {
             return;
         }
-        let cur = self.selected_idx.get() as isize;
-        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
-        if next != self.selected_idx.get() {
+        let cur = self.selected_idx.get();
+        let next = (cur as isize + delta).clamp(0, len as isize - 1) as usize;
+        if next != cur {
             self.selected_idx.set(next);
-            self.render_cards();
-            if let Some(child) = self.chrome.list_box.observe_children().item(next as u32) {
-                if let Ok(w) = child.downcast::<gtk::Widget>() {
-                    if let Some(b) = w.compute_bounds(&self.chrome.list_box) {
-                        let vadj = self.chrome.scroller.vadjustment();
-                        let top = b.y() as f64;
-                        let bot = top + b.height() as f64;
-                        let page = vadj.page_size();
-                        let val = vadj.value();
-                        if top < val {
-                            vadj.set_value(top);
-                        } else if bot > val + page {
-                            vadj.set_value((bot - page).max(0.0));
-                        }
-                    }
-                }
+            let children = self.chrome.list_box.observe_children();
+            if let Some(old_w) = children.item(cur as u32).and_then(|o| o.downcast::<gtk::Widget>().ok()) {
+                old_w.remove_css_class("selected");
+            }
+            if let Some(new_w) = children.item(next as u32).and_then(|o| o.downcast::<gtk::Widget>().ok()) {
+                new_w.add_css_class("selected");
+                self.scroll_widget_into_view(&new_w);
             }
         }
     }
@@ -1109,6 +1177,13 @@ impl ClipVApp {
     }
 
     fn delete_item(self: &Rc<Self>, id: ClipId) {
+        let blob_id = self.items.borrow().iter().find(|i| i.id == id).and_then(|i| match &i.kind {
+            ClipKind::Image { blob_id, .. } => Some(blob_id.clone()),
+            _ => None,
+        });
+        if let Some(bid) = blob_id {
+            self.tex_cache.borrow_mut().remove(&bid);
+        }
         if let Ok(mut c) = Client::connect() {
             let _ = c.call(&Request::Delete { id });
         }
@@ -1460,6 +1535,7 @@ fn wire_footer_and_header_buttons(me: &Rc<ClipVApp>) {
             if let Ok(mut c) = Client::connect() {
                 let _ = c.call(&Request::ClearUnpinned);
             }
+            me_ref.tex_cache.borrow_mut().clear();
             me_ref.reload_items();
         });
     }

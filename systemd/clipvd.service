@@ -8,8 +8,6 @@ ExecStart=%h/.local/bin/clipvd
 Restart=on-failure
 RestartSec=2
 
-StateDirectory=clipv
-StateDirectoryMode=0700
 ConfigurationDirectory=clipv
 ConfigurationDirectoryMode=0700
 RuntimeDirectory=clipv

@@ -481,6 +481,25 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
 }
 
 /* ==================== SHARED CONTROLS ==================== */
+/* Hover labels: the popup window is transparent, so tooltips need their own
+   solid, readable bubble instead of inheriting "no background". */
+.dark-theme tooltip, .dark-theme tooltip.background {
+  background-color: rgba(28, 30, 38, 0.97);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  padding: 4px 9px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.50);
+}
+.dark-theme tooltip label { color: #F3F4F6; font-size: 11.5px; font-weight: 500; }
+.light-theme tooltip, .light-theme tooltip.background {
+  background-color: rgba(255, 255, 255, 0.98);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 8px;
+  padding: 4px 9px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
+}
+.light-theme tooltip label { color: #0F172A; font-size: 11.5px; font-weight: 500; }
+
 .card-actions { opacity: 0.0; transition: opacity 100ms ease-out; }
 .clip-card:hover .card-actions,
 .clip-card.selected .card-actions,
@@ -780,7 +799,7 @@ button.secondary-pill, button.danger-pill {
   border: 1px solid rgba(248, 113, 113, 0.30);
   color: #FCA5A5;
 }
-.dark-theme button.danger-pill:hover, .dark-theme button.danger-pill.armed {
+.dark-theme button.danger-pill:hover, .dark-theme button.danger-pill.armed, .dark-theme button.secondary-pill.armed {
   background-color: rgba(220, 38, 38, 0.78);
   border-color: rgba(248, 113, 113, 0.65);
   color: #ffffff;
@@ -790,7 +809,7 @@ button.secondary-pill, button.danger-pill {
   border: 1px solid rgba(220, 38, 38, 0.25);
   color: #B91C1C;
 }
-.light-theme button.danger-pill:hover, .light-theme button.danger-pill.armed {
+.light-theme button.danger-pill:hover, .light-theme button.danger-pill.armed, .light-theme button.secondary-pill.armed {
   background-color: #DC2626;
   border-color: #DC2626;
   color: #ffffff;

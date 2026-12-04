@@ -101,6 +101,7 @@ pub struct State {
     revision: u64,
     items: Vec<ClipItem>,
     settings: AppSettings,
+    last_key_attempt: Option<std::time::Instant>,
 }
 
 impl State {
@@ -166,6 +167,7 @@ impl State {
             revision: 1,
             items,
             settings,
+            last_key_attempt: None,
         };
         if st.key.is_some() && st.vault_loaded {
             if st.enforce_retention() {
@@ -198,6 +200,7 @@ impl State {
             revision: 1,
             items: Vec::new(),
             settings: AppSettings::default(),
+            last_key_attempt: None,
         }
     }
 
@@ -222,6 +225,7 @@ impl State {
             revision: 1,
             items: Vec::new(),
             settings: AppSettings::default(),
+            last_key_attempt: None,
         }
     }
 
@@ -235,7 +239,9 @@ impl State {
             next_id: self.next_id,
             items: self.items.clone(),
         };
-        let _ = store::save_vault(&self.data_dir.join("vault.enc"), k, &snap);
+        if let Err(e) = store::save_vault(&self.data_dir.join("vault.enc"), k, &snap) {
+            eprintln!("clipvd: could not save history: {e}");
+        }
     }
 
     pub(crate) fn unlock_with_key(&mut self, k: Key) {
@@ -294,6 +300,13 @@ impl State {
         if self.key.is_some() || cfg!(test) {
             return;
         }
+        // While the keyring stays locked, ask it at most every few seconds
+        // instead of on every single copy.
+        let now = std::time::Instant::now();
+        if self.last_key_attempt.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(5)) {
+            return;
+        }
+        self.last_key_attempt = Some(now);
         if let KeyState::Ready(k) = keyring::get_or_create() {
             self.unlock_with_key(k);
         }
@@ -808,7 +821,17 @@ impl State {
             }
             Request::WipeAll => {
                 self.items.clear();
-                self.gc_blobs();
+                // "Wipe all" means all: also blobs we cannot index right now
+                // (keyring locked) and any vault that was set aside earlier.
+                let _ = fs::remove_dir_all(self.data_dir.join("blobs"));
+                let _ = fs::create_dir_all(self.data_dir.join("blobs"));
+                if let Ok(entries) = fs::read_dir(&self.data_dir) {
+                    for ent in entries.flatten() {
+                        if ent.file_name().to_string_lossy().starts_with("vault.unreadable-") {
+                            let _ = fs::remove_file(ent.path());
+                        }
+                    }
+                }
                 let _ = fs::remove_file(self.data_dir.join("vault.enc"));
                 let _ = fs::remove_dir_all(self.runtime_dir.join("outgoing"));
                 let _ = fs::create_dir_all(self.runtime_dir.join("outgoing"));

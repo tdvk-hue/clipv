@@ -1,4 +1,5 @@
 use clipv_proto::{AnchorMode, AppSettings, RetentionMode, ThemeMode};
+use gtk::glib;
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -372,7 +373,7 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     {
         let clr = Rc::clone(&cb.on_clear_unpinned);
         let toast = Rc::clone(&cb.on_toast);
-        clear_btn.connect_clicked(move |_| {
+        confirm_on_second_click(&clear_btn, "Clear unpinned", "Confirm clear?", move || {
             clr();
             toast("Cleared unpinned clips".into());
         });
@@ -381,24 +382,12 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     let wipe_btn = gtk::Button::with_label("Wipe all history");
     wipe_btn.add_css_class("danger-pill");
     wipe_btn.set_hexpand(true);
-    let armed = Rc::new(RefCell::new(false));
     {
         let wipe = Rc::clone(&cb.on_wipe_all);
         let toast = Rc::clone(&cb.on_toast);
-        let armed_ref = Rc::clone(&armed);
-        wipe_btn.connect_clicked(move |b| {
-            let mut is_armed = armed_ref.borrow_mut();
-            if !*is_armed {
-                *is_armed = true;
-                b.add_css_class("armed");
-                b.set_label("Confirm wipe all?");
-            } else {
-                *is_armed = false;
-                b.remove_css_class("armed");
-                b.set_label("Wipe all history");
-                wipe();
-                toast("Wiped all history".into());
-            }
+        confirm_on_second_click(&wipe_btn, "Wipe all history", "Confirm wipe all?", move || {
+            wipe();
+            toast("Wiped all history".into());
         });
     }
 
@@ -410,6 +399,40 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     scroller.set_child(Some(&body));
     root.append(&scroller);
     root
+}
+
+/// Destructive buttons ask once more: the first click arms the button, a
+/// second click within a few seconds runs `action`, otherwise it calms down.
+fn confirm_on_second_click(
+    btn: &gtk::Button,
+    idle_label: &'static str,
+    confirm_label: &'static str,
+    action: impl Fn() + 'static,
+) {
+    let disarm_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    btn.connect_clicked(move |b| {
+        if let Some(id) = disarm_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if b.has_css_class("armed") {
+            b.remove_css_class("armed");
+            b.set_label(idle_label);
+            action();
+            return;
+        }
+        b.add_css_class("armed");
+        b.set_label(confirm_label);
+        let weak = b.downgrade();
+        let timer = Rc::clone(&disarm_timer);
+        let id = glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || {
+            *timer.borrow_mut() = None;
+            if let Some(b) = weak.upgrade() {
+                b.remove_css_class("armed");
+                b.set_label(idle_label);
+            }
+        });
+        *disarm_timer.borrow_mut() = Some(id);
+    });
 }
 
 fn rebuild_app_chips(
@@ -506,7 +529,6 @@ fn segmented(labels: &[&str], active_idx: usize, on_pick: impl Fn(usize) + 'stat
     group.add_css_class("seg-group");
     group.set_valign(gtk::Align::Center);
 
-    let buttons: Rc<RefCell<Vec<gtk::Button>>> = Rc::new(RefCell::new(Vec::new()));
     let cb = Rc::new(on_pick);
 
     for (idx, label) in labels.iter().enumerate() {
@@ -515,19 +537,21 @@ fn segmented(labels: &[&str], active_idx: usize, on_pick: impl Fn(usize) + 'stat
         if idx == active_idx {
             btn.add_css_class("active");
         }
-        let all = Rc::clone(&buttons);
         let f = Rc::clone(&cb);
-        btn.connect_clicked(move |_| {
-            for (i, b) in all.borrow().iter().enumerate() {
-                if i == idx {
-                    b.add_css_class("active");
+        // Siblings are found through the parent, so buttons never hold strong
+        // references to each other (which would keep closed settings alive).
+        btn.connect_clicked(move |clicked| {
+            let mut sibling = clicked.parent().and_then(|p| p.first_child());
+            while let Some(w) = sibling {
+                if &w == clicked.upcast_ref::<gtk::Widget>() {
+                    w.add_css_class("active");
                 } else {
-                    b.remove_css_class("active");
+                    w.remove_css_class("active");
                 }
+                sibling = w.next_sibling();
             }
             f(idx);
         });
-        buttons.borrow_mut().push(btn.clone());
         group.append(&btn);
     }
 

@@ -874,7 +874,9 @@ impl ClipVApp {
     fn move_panel(&self, x: f64, y: f64) {
         self.panel_pos.set((x, y));
         self.overlay.queue_allocate();
-        if self.settings.borrow().glass_enabled && self.shown.get() {
+        // While dragging, the blur follows from the frame-paint hook so it
+        // lands in the same frame as the panel instead of running ahead of it.
+        if self.settings.borrow().glass_enabled && self.shown.get() && !self.dragging.get() {
             self.glass.refresh_at(self.panel_rect());
         }
     }

@@ -30,7 +30,7 @@ const BATCH_SIZE: usize = 30;
 
 thread_local! {
     static LIVE_RELOAD_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
-    static THUMB_DONE_CB: RefCell<Option<Rc<dyn Fn(String, Option<gdk::Texture>)>>> = RefCell::new(None);
+    static THUMB_DONE_CB: RefCell<Option<Rc<dyn Fn(u64, String, Option<gdk::Texture>)>>> = RefCell::new(None);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,7 +168,11 @@ struct ClipVApp {
     just_dragged: Cell<bool>,
     pending_pointer_snap: Cell<bool>,
     motion_fallback_timer: RefCell<Option<glib::SourceId>>,
+    fade_tick: RefCell<Option<gtk::TickCallbackId>>,
+    subview_cleanup_timer: RefCell<Option<glib::SourceId>>,
     rendered_count: Cell<usize>,
+    cache_gen: Cell<u64>,
+    last_query_key: RefCell<(String, FilterKind)>,
     tex_cache: RefCell<HashMap<String, gdk::Texture>>,
     pending_thumbs: RefCell<HashSet<String>>,
     thumb_pics: RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Picture>>>>,
@@ -257,7 +261,11 @@ impl ClipVApp {
             just_dragged: Cell::new(false),
             pending_pointer_snap: Cell::new(false),
             motion_fallback_timer: RefCell::new(None),
+            fade_tick: RefCell::new(None),
+            subview_cleanup_timer: RefCell::new(None),
             rendered_count: Cell::new(0),
+            cache_gen: Cell::new(0),
+            last_query_key: RefCell::new((String::new(), FilterKind::All)),
             tex_cache: RefCell::new(HashMap::new()),
             pending_thumbs: RefCell::new(HashSet::new()),
             thumb_pics: RefCell::new(HashMap::new()),
@@ -529,7 +537,10 @@ impl ClipVApp {
 
         let me_thumb = Rc::clone(self);
         THUMB_DONE_CB.with(|cell| {
-            *cell.borrow_mut() = Some(Rc::new(move |blob_id, tex_opt| {
+            *cell.borrow_mut() = Some(Rc::new(move |epoch, blob_id, tex_opt| {
+                if epoch != me_thumb.cache_gen.get() {
+                    return;
+                }
                 me_thumb.pending_thumbs.borrow_mut().remove(&blob_id);
                 let pics = me_thumb.thumb_pics.borrow_mut().remove(&blob_id).unwrap_or_default();
                 if let Some(tex) = tex_opt {
@@ -569,7 +580,27 @@ impl ClipVApp {
         });
     }
 
+    fn cancel_subview_cleanup(&self) {
+        if let Some(id) = self.subview_cleanup_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn invalidate_thumb_cache(&self, single_blob: Option<&str>) {
+        self.cache_gen.set(self.cache_gen.get().wrapping_add(1));
+        if let Some(bid) = single_blob {
+            self.tex_cache.borrow_mut().remove(bid);
+            self.pending_thumbs.borrow_mut().remove(bid);
+            self.thumb_pics.borrow_mut().remove(bid);
+        } else {
+            self.tex_cache.borrow_mut().clear();
+            self.pending_thumbs.borrow_mut().clear();
+            self.thumb_pics.borrow_mut().clear();
+        }
+    }
+
     fn set_mode(self: &Rc<Self>, next: ViewMode) {
+        self.cancel_subview_cleanup();
         let prev = self.mode.get();
         self.mode.set(next);
         self.chrome.confirm_bar.set_visible(false);
@@ -664,14 +695,17 @@ impl ClipVApp {
     }
 
     fn schedule_subview_cleanup(self: &Rc<Self>) {
+        self.cancel_subview_cleanup();
         let me = Rc::clone(self);
-        glib::timeout_add_local_once(Duration::from_millis(180), move || {
+        let id = glib::timeout_add_local_once(Duration::from_millis(180), move || {
+            *me.subview_cleanup_timer.borrow_mut() = None;
             if matches!(me.mode.get(), ViewMode::Clipboard | ViewMode::Emoji) {
                 if let Some(old) = me.chrome.body_stack.child_by_name("subview") {
                     me.chrome.body_stack.remove(&old);
                 }
             }
         });
+        *self.subview_cleanup_timer.borrow_mut() = Some(id);
     }
 
     fn build_settings_inline(self: &Rc<Self>) -> gtk::Box {
@@ -690,14 +724,14 @@ impl ClipVApp {
                     if let Ok(mut c) = Client::connect() {
                         let _ = c.call(&Request::ClearUnpinned);
                     }
-                    me3.tex_cache.borrow_mut().clear();
+                    me3.invalidate_thumb_cache(None);
                     me3.reload_items();
                 }),
                 on_wipe_all: Rc::new(move || {
                     if let Ok(mut c) = Client::connect() {
                         let _ = c.call(&Request::WipeAll);
                     }
-                    me4.tex_cache.borrow_mut().clear();
+                    me4.invalidate_thumb_cache(None);
                     me4.reload_items();
                 }),
                 on_toast: Rc::new(move |msg| me5.show_toast(&msg)),
@@ -831,15 +865,23 @@ impl ClipVApp {
         }
     }
 
+    fn cancel_fade_tick(&self) {
+        if let Some(id) = self.fade_tick.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
     fn animate_panel_in(self: &Rc<Self>) {
+        self.cancel_fade_tick();
         self.chrome.panel.set_opacity(0.0);
         let weak = Rc::downgrade(self);
         let start_us = Cell::new(None::<i64>);
-        self.chrome.panel.add_tick_callback(move |panel, clock| {
+        let id = self.chrome.panel.add_tick_callback(move |panel, clock| {
             let Some(me) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             if !me.shown.get() || me.pending_pointer_snap.get() {
+                *me.fade_tick.borrow_mut() = None;
                 return glib::ControlFlow::Break;
             }
             let now = clock.frame_time();
@@ -855,11 +897,13 @@ impl ClipVApp {
             panel.set_opacity(eased);
             if t >= 1.0 {
                 panel.set_opacity(1.0);
+                *me.fade_tick.borrow_mut() = None;
                 glib::ControlFlow::Break
             } else {
                 glib::ControlFlow::Continue
             }
         });
+        *self.fade_tick.borrow_mut() = Some(id);
     }
 
     fn apply_pointer_snap(self: &Rc<Self>, sx: f64, sy: f64) {
@@ -901,6 +945,9 @@ impl ClipVApp {
         self.pending_pointer_snap.set(false);
         self.cancel_motion_fallback_timer();
         self.chrome.search_entry.set_text("");
+        if let Some(id) = self.search_timer.borrow_mut().take() {
+            id.remove();
+        }
         self.set_mode(ViewMode::Clipboard);
 
         let (mw, mh) = active_monitor_size(&self.win);
@@ -1018,6 +1065,8 @@ impl ClipVApp {
     fn hide(&self) {
         self.pending_pointer_snap.set(false);
         self.cancel_motion_fallback_timer();
+        self.cancel_fade_tick();
+        self.cancel_subview_cleanup();
         self.chrome.panel.set_opacity(1.0);
         self.shown.set(false);
         self.was_active.set(false);
@@ -1033,7 +1082,7 @@ impl ClipVApp {
         let mut pinned_total = 0;
         if let Ok(mut c) = Client::connect() {
             if let Ok(Reply::Items { items, total: t, pinned_total: pt }) = c.call(&Request::List {
-                query,
+                query: query.clone(),
                 filter,
                 limit: 500,
             }) {
@@ -1045,6 +1094,25 @@ impl ClipVApp {
         self.chrome
             .subtitle_lbl
             .set_text(&format!("{total} saved · {pinned_total} pinned"));
+
+        let same_view = *self.last_query_key.borrow() == (query.clone(), filter);
+        let unchanged =
+            same_view && fetched == *self.items.borrow() && self.chrome.list_box.first_child().is_some();
+        if unchanged {
+            return;
+        }
+
+        let prev_scroll = if same_view {
+            self.chrome.scroller.vadjustment().value()
+        } else {
+            0.0
+        };
+        let min_render = if same_view {
+            self.rendered_count.get().max(BATCH_SIZE)
+        } else {
+            BATCH_SIZE
+        };
+        *self.last_query_key.borrow_mut() = (query, filter);
 
         let active_tags: Vec<TagColor> = TagColor::ALL
             .iter()
@@ -1061,6 +1129,16 @@ impl ClipVApp {
         }
         *self.items.borrow_mut() = fetched;
         self.render_cards();
+        let target_count = min_render.max(self.selected_idx.get() + 1).min(len);
+        while self.rendered_count.get() < target_count {
+            self.render_next_batch();
+        }
+        if prev_scroll > 0.0 {
+            let vadj = self.chrome.scroller.vadjustment();
+            glib::idle_add_local_once(move || {
+                vadj.set_value(prev_scroll);
+            });
+        }
     }
 
     fn render_cards(self: &Rc<Self>) {
@@ -1153,6 +1231,7 @@ impl ClipVApp {
         if !self.pending_thumbs.borrow_mut().insert(blob_id.to_string()) {
             return;
         }
+        let epoch = self.cache_gen.get();
         let bid = blob_id.to_string();
         std::thread::spawn(move || {
             let decoded = (|| -> Option<(Vec<u8>, i32, i32, i32, bool)> {
@@ -1181,7 +1260,7 @@ impl ClipVApp {
                 });
                 THUMB_DONE_CB.with(|cell| {
                     if let Some(cb) = cell.borrow().as_ref() {
-                        cb(bid, tex);
+                        cb(epoch, bid, tex);
                     }
                 });
             });
@@ -1367,6 +1446,7 @@ impl ClipVApp {
                     .win
                     .clipboard()
                     .set_content(Some(&gdk::ContentProvider::new_union(&[html_prov, text_prov])));
+                WidgetExt::display(&self.win).sync();
                 self.hide();
                 if !self.shell.refocus_and_paste(auto_paste) {
                     self.shell.paste_item("text/plain", &item.text, false, auto_paste);
@@ -1407,7 +1487,7 @@ impl ClipVApp {
             _ => None,
         });
         if let Some(bid) = blob_id {
-            self.tex_cache.borrow_mut().remove(&bid);
+            self.invalidate_thumb_cache(Some(&bid));
         }
         if let Ok(mut c) = Client::connect() {
             let _ = c.call(&Request::Delete { id });
@@ -1764,7 +1844,7 @@ fn wire_footer_and_header_buttons(me: &Rc<ClipVApp>) {
             if let Ok(mut c) = Client::connect() {
                 let _ = c.call(&Request::ClearUnpinned);
             }
-            me_ref.tex_cache.borrow_mut().clear();
+            me_ref.invalidate_thumb_cache(None);
             me_ref.reload_items();
         });
     }
@@ -1936,12 +2016,22 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
     win.present();
 
     let ctx = glib::MainContext::default();
-    let deadline = std::time::Instant::now() + Duration::from_millis(240);
-    while std::time::Instant::now() < deadline {
+    let max_wait = std::time::Instant::now() + Duration::from_millis(1200);
+    while std::time::Instant::now() < max_wait {
         while ctx.pending() {
             ctx.iteration(false);
         }
+        if backdrop.width() > 0 && backdrop.height() > 0 {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(12));
+    }
+    let settle = std::time::Instant::now() + Duration::from_millis(80);
+    while std::time::Instant::now() < settle {
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 
     let paintable = gtk::WidgetPaintable::new(Some(&backdrop));

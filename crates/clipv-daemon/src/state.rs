@@ -393,7 +393,7 @@ impl State {
             if !source_app.is_empty() {
                 existing.source_app = sanitize_display(&source_app);
             }
-            if existing.html.is_none() && html.is_some() {
+            if html.is_some() {
                 existing.html = html;
             }
             let id = existing.id;
@@ -534,8 +534,11 @@ impl State {
             Request::UpdateSettings { settings } => {
                 self.settings = settings;
                 save_settings(&self.config_dir, &self.settings);
+                let before = self.items.len();
                 self.enforce_limit();
-                self.revision += 1;
+                if self.items.len() != before {
+                    self.revision += 1;
+                }
                 self.persist();
                 Reply::Settings(self.settings.clone())
             }

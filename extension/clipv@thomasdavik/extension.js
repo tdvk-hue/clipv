@@ -580,12 +580,7 @@ export default class ClipVBridge extends Extension {
                     return;
                 }
                 clipboard.get_content(St.ClipboardType.CLIPBOARD, 'text/html', (_cb2, bytes) => {
-                    let html = null;
-                    if (bytes) {
-                        const data = bytes.get_data();
-                        if (data && data.length > 0 && data.length <= 512 * 1024)
-                            html = new TextDecoder().decode(data);
-                    }
+                    const html = bytes ? this._decodeHtml(bytes.get_data()) : null;
                     this._pushToDaemon({
                         op: 'push_clip',
                         mime: 'text/plain',
@@ -596,6 +591,26 @@ export default class ClipVBridge extends Extension {
                     });
                 });
             });
+        }
+    }
+
+    _decodeHtml(data) {
+        if (!data || data.length === 0 || data.length > 512 * 1024)
+            return null;
+        let encoding = 'utf-8';
+        let view = data;
+        if (data.length >= 2 && data[0] === 0xFF && data[1] === 0xFE) {
+            encoding = 'utf-16le';
+            view = data.subarray(2);
+        } else if (data.length >= 2 && data[0] === 0xFE && data[1] === 0xFF) {
+            encoding = 'utf-16be';
+            view = data.subarray(2);
+        }
+        try {
+            const decoded = new TextDecoder(encoding).decode(view).replace(/\0/g, '');
+            return decoded.trim().length > 0 ? decoded : null;
+        } catch {
+            return null;
         }
     }
 

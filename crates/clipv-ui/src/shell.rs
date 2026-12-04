@@ -222,6 +222,8 @@ impl GlassTracker {
                         && (a.1 - b.1).abs() < 0.5
                         && (a.2 - b.2).abs() < 0.5
                         && (a.3 - b.3).abs() < 0.5
+                        && (a.4 - b.4).abs() < 0.5
+                        && (a.5 - b.5).abs() < 0.015
                 })
         };
         if same {

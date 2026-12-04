@@ -62,6 +62,10 @@ pub enum Request {
         id: ClipId,
         tag: Option<TagColor>,
     },
+    UpdateText {
+        id: ClipId,
+        text: String,
+    },
     Delete {
         id: ClipId,
     },

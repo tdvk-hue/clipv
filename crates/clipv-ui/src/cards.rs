@@ -1,3 +1,4 @@
+use crate::markup::{highlight_code_pango, highlight_query_pango};
 use clipv_proto::{ClipId, ClipItem, ClipKind, TagColor};
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
@@ -8,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct CardCallbacks {
     pub on_paste: Rc<dyn Fn(ClipId, bool)>,
     pub on_copy_raw: Rc<dyn Fn(String)>,
+    pub on_edit: Rc<dyn Fn(ClipId)>,
     pub on_toggle_pin: Rc<dyn Fn(ClipId)>,
     pub on_set_tag: Rc<dyn Fn(ClipId, Option<TagColor>)>,
     pub on_delete: Rc<dyn Fn(ClipId)>,
@@ -44,17 +46,29 @@ pub fn build_card(
     item: &ClipItem,
     index: usize,
     selected: bool,
+    query: &str,
+    is_dark: bool,
     image_texture: Option<&gdk::Texture>,
     cb: &CardCallbacks,
 ) -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    card.add_css_class("clip-card");
+    let outer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    outer.add_css_class("clip-card");
     if selected {
-        card.add_css_class("selected");
+        outer.add_css_class("selected");
     }
     if item.pinned {
-        card.add_css_class("has-pin");
+        outer.add_css_class("has-pin");
     }
+
+    if let Some(tag) = item.tag {
+        let bar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        bar.add_css_class("tag-accent");
+        bar.add_css_class(&format!("tag-{}", tag.label().to_ascii_lowercase()));
+        outer.append(&bar);
+    }
+
+    let card = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    card.set_hexpand(true);
 
     // Top row: index + kind pill + tag dot + meta + actions
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -112,16 +126,17 @@ pub fn build_card(
         .ellipsize(pango::EllipsizeMode::End)
         .build();
     meta_lbl.add_css_class("clip-meta");
+    meta_lbl.set_valign(gtk::Align::Center);
     top.append(&meta_lbl);
 
-    // Quick actions
-    let acts = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    // Quick actions (native symbolic icons)
+    let acts = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     acts.add_css_class("card-actions");
 
     let id = item.id;
 
     // Pin button
-    let pin_btn = gtk::Button::with_label(if item.pinned { "★" } else { "☆" });
+    let pin_btn = gtk::Button::from_icon_name("view-pin-symbolic");
     pin_btn.add_css_class("card-act");
     if item.pinned {
         pin_btn.add_css_class("pinned");
@@ -133,9 +148,9 @@ pub fn build_card(
     }
     acts.append(&pin_btn);
 
-    // Tag picker popover (single clean button, no nested double border)
+    // Tag picker popover
     let tag_btn = gtk::MenuButton::new();
-    tag_btn.set_child(Some(&gtk::Label::new(Some("●"))));
+    tag_btn.set_child(Some(&gtk::Image::from_icon_name("color-select-symbolic")));
     tag_btn.add_css_class("card-tag-menu");
     tag_btn.set_tooltip_text(Some("Color tag"));
     let pop = gtk::Popover::new();
@@ -161,7 +176,7 @@ pub fn build_card(
         });
         pop_box.append(&dot_btn);
     }
-    let clr_tag = gtk::Button::with_label("×");
+    let clr_tag = gtk::Button::from_icon_name("window-close-symbolic");
     clr_tag.add_css_class("card-act");
     {
         let f = Rc::clone(&cb.on_set_tag);
@@ -176,9 +191,19 @@ pub fn build_card(
     tag_btn.set_popover(Some(&pop));
     acts.append(&tag_btn);
 
-    // Plain-text paste button (for text/code/link/color)
+    // Inspect / Edit button
+    let edit_btn = gtk::Button::from_icon_name("document-edit-symbolic");
+    edit_btn.add_css_class("card-act");
+    edit_btn.set_tooltip_text(Some("Inspect / Edit (Ctrl+E)"));
+    {
+        let f = Rc::clone(&cb.on_edit);
+        edit_btn.connect_clicked(move |_| f(id));
+    }
+    acts.append(&edit_btn);
+
+    // Plain-text paste button
     if !matches!(item.kind, ClipKind::Image { .. }) {
-        let plain_btn = gtk::Button::with_label("T");
+        let plain_btn = gtk::Button::from_icon_name("edit-paste-symbolic");
         plain_btn.add_css_class("card-act");
         plain_btn.set_tooltip_text(Some("Paste as plain text (Shift+Enter)"));
         let f = Rc::clone(&cb.on_paste);
@@ -187,7 +212,7 @@ pub fn build_card(
     }
 
     // Delete button
-    let del_btn = gtk::Button::with_label("×");
+    let del_btn = gtk::Button::from_icon_name("user-trash-symbolic");
     del_btn.add_css_class("card-act");
     del_btn.add_css_class("danger");
     del_btn.set_tooltip_text(Some("Delete (Ctrl+Del)"));
@@ -204,13 +229,13 @@ pub fn build_card(
     match &item.kind {
         ClipKind::Text { chars, words, .. } => {
             let lbl = gtk::Label::builder()
-                .label(&item.preview)
                 .xalign(0.0)
                 .wrap(true)
                 .wrap_mode(pango::WrapMode::WordChar)
-                .lines(3)
+                .lines(2)
                 .ellipsize(pango::EllipsizeMode::End)
                 .build();
+            lbl.set_markup(&highlight_query_pango(&item.preview, query, is_dark));
             lbl.add_css_class("clip-text");
             card.append(&lbl);
 
@@ -221,26 +246,26 @@ pub fn build_card(
             sub.add_css_class("clip-meta");
             card.append(&sub);
         }
-        ClipKind::Code { lines, .. } => {
+        ClipKind::Code { language, lines } => {
             let snippet: String = item
                 .preview
                 .lines()
-                .take(4)
+                .take(3)
                 .collect::<Vec<_>>()
                 .join("\n");
             let code_lbl = gtk::Label::builder()
-                .label(&snippet)
                 .xalign(0.0)
                 .wrap(true)
                 .wrap_mode(pango::WrapMode::Char)
-                .lines(4)
+                .lines(3)
                 .ellipsize(pango::EllipsizeMode::End)
                 .build();
+            code_lbl.set_markup(&highlight_code_pango(&snippet, language, is_dark));
             code_lbl.add_css_class("code-box");
             card.append(&code_lbl);
 
             let sub = gtk::Label::builder()
-                .label(&format!("{lines} lines"))
+                .label(&format!("{language} · {lines} lines"))
                 .xalign(0.0)
                 .build();
             sub.add_css_class("clip-meta");
@@ -252,10 +277,10 @@ pub fn build_card(
             col.set_hexpand(true);
 
             let dom_lbl = gtk::Label::builder()
-                .label(domain)
                 .xalign(0.0)
                 .ellipsize(pango::EllipsizeMode::End)
                 .build();
+            dom_lbl.set_markup(&highlight_query_pango(domain, query, is_dark));
             dom_lbl.add_css_class("clip-text");
             col.append(&dom_lbl);
 
@@ -269,7 +294,7 @@ pub fn build_card(
 
             row.append(&col);
 
-            let open_btn = gtk::Button::with_label("↗");
+            let open_btn = gtk::Button::from_icon_name("web-browser-symbolic");
             open_btn.add_css_class("card-act");
             open_btn.set_valign(gtk::Align::Center);
             open_btn.set_tooltip_text(Some("Open link in browser"));
@@ -333,25 +358,36 @@ pub fn build_card(
             card.append(&row);
         }
         ClipKind::Image { width, height, bytes, .. } => {
+            let dim = if *width > 0 && *height > 0 {
+                format!("{width} × {height} · {}", format_bytes(*bytes))
+            } else {
+                format_bytes(*bytes)
+            };
             if let Some(tex) = image_texture {
                 let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 wrap.add_css_class("img-thumb-wrap");
                 wrap.set_overflow(gtk::Overflow::Hidden);
+
+                let overlay = gtk::Overlay::new();
                 let pic = gtk::Picture::for_paintable(tex);
                 pic.set_content_fit(gtk::ContentFit::Cover);
                 pic.set_can_shrink(true);
-                pic.set_size_request(-1, 88);
-                wrap.append(&pic);
+                pic.set_size_request(-1, 74);
+                overlay.set_child(Some(&pic));
+
+                let pill = gtk::Label::new(Some(&dim));
+                pill.add_css_class("img-overlay-pill");
+                pill.set_halign(gtk::Align::End);
+                pill.set_valign(gtk::Align::End);
+                overlay.add_overlay(&pill);
+
+                wrap.append(&overlay);
                 card.append(&wrap);
-            }
-            let dim = if *width > 0 && *height > 0 {
-                format!("{width} × {height} px · {}", format_bytes(*bytes))
             } else {
-                format!("Image · {}", format_bytes(*bytes))
-            };
-            let sub = gtk::Label::builder().label(&dim).xalign(0.0).build();
-            sub.add_css_class("clip-meta");
-            card.append(&sub);
+                let sub = gtk::Label::builder().label(&dim).xalign(0.0).build();
+                sub.add_css_class("clip-meta");
+                card.append(&sub);
+            }
         }
         ClipKind::File { paths, count } => {
             let first = paths.first().map(String::as_str).unwrap_or("");
@@ -369,13 +405,26 @@ pub fn build_card(
             } else {
                 name
             };
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.set_valign(gtk::Align::Center);
+            let ico_name = if p.is_dir() {
+                "folder-symbolic"
+            } else if first.ends_with(".png") || first.ends_with(".jpg") || first.ends_with(".webp") {
+                "image-x-generic-symbolic"
+            } else {
+                "text-x-generic-symbolic"
+            };
+            row.append(&gtk::Image::from_icon_name(ico_name));
+
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+            col.set_hexpand(true);
             let lbl = gtk::Label::builder()
-                .label(&title)
                 .xalign(0.0)
                 .ellipsize(pango::EllipsizeMode::End)
                 .build();
+            lbl.set_markup(&highlight_query_pango(&title, query, is_dark));
             lbl.add_css_class("clip-text");
-            card.append(&lbl);
+            col.append(&lbl);
 
             let path_lbl = gtk::Label::builder()
                 .label(&parent)
@@ -383,13 +432,18 @@ pub fn build_card(
                 .ellipsize(pango::EllipsizeMode::Middle)
                 .build();
             path_lbl.add_css_class("clip-meta");
-            card.append(&path_lbl);
+            col.append(&path_lbl);
+            row.append(&col);
+            card.append(&row);
         }
         ClipKind::Character { codepoint } => {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             row.set_valign(gtk::Align::Center);
-            let glyph = gtk::Label::new(Some(&item.preview));
-            glyph.set_markup(&format!("<span size='22000'>{}</span>", glib::markup_escape_text(&item.preview)));
+            let glyph = gtk::Label::new(None);
+            glyph.set_markup(&format!(
+                "<span size='21000'>{}</span>",
+                glib::markup_escape_text(&item.preview)
+            ));
             row.append(&glyph);
             let cp = gtk::Label::builder().label(codepoint).xalign(0.0).build();
             cp.add_css_class("clip-meta");
@@ -398,29 +452,72 @@ pub fn build_card(
         }
     }
 
-    card
+    outer.append(&card);
+    outer
 }
 
-/// Builds a crisp synthetic RGBA texture for `--render-preview` so the Image
-/// card preview demonstrates real thumbnail rendering without needing external files.
+/// Renders a crisp synthetic UI/chart screenshot graphic for `--render-preview`.
 pub fn sample_preview_texture() -> gdk::Texture {
-    let w = 360;
-    let h = 110;
+    let w = 400;
+    let h = 92;
     let mut rgba = vec![0u8; (w * h * 4) as usize];
+
     for y in 0..h {
         for x in 0..w {
             let idx = ((y * w + x) * 4) as usize;
             let fx = x as f32 / w as f32;
             let fy = y as f32 / h as f32;
-            let r = (24.0 + fx * 64.0 + (1.0 - fy) * 32.0) as u8;
-            let g = (74.0 + fy * 95.0 + fx * 42.0) as u8;
-            let b = (165.0 + fx * 75.0) as u8;
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
+
+            let mut r = 18.0 + fx * 10.0;
+            let mut g = 24.0 + fy * 14.0;
+            let mut b = 42.0 + fx * 22.0;
+
+            if y < 22 {
+                r += 8.0;
+                g += 10.0;
+                b += 14.0;
+            }
+            if y == 22 {
+                r = 55.0;
+                g = 68.0;
+                b = 98.0;
+            }
+
+            let dot = |cx: i32, cy: i32, cr: f32, cg: f32, cb: f32, r_out: &mut f32, g_out: &mut f32, b_out: &mut f32| {
+                let dx = (x - cx) as f32;
+                let dy = (y - cy) as f32;
+                if dx * dx + dy * dy <= 16.0 {
+                    *r_out = cr;
+                    *g_out = cg;
+                    *b_out = cb;
+                }
+            };
+            dot(16, 11, 248.0, 113.0, 113.0, &mut r, &mut g, &mut b);
+            dot(30, 11, 250.0, 204.0, 21.0, &mut r, &mut g, &mut b);
+            dot(44, 11, 74.0, 222.0, 128.0, &mut r, &mut g, &mut b);
+
+            if y > 26 {
+                let wave = 66.0 - (fx * 6.5).sin() * 14.0 - (fx * 2.2) * 18.0;
+                let yf = y as f32;
+                if (yf - wave).abs() < 1.6 {
+                    r = 96.0;
+                    g = 185.0;
+                    b = 255.0;
+                } else if yf > wave {
+                    let depth = ((h as f32 - yf) / 50.0).clamp(0.0, 1.0);
+                    r += 24.0 * depth;
+                    g += 72.0 * depth;
+                    b += 130.0 * depth;
+                }
+            }
+
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
             rgba[idx + 3] = 255;
         }
     }
+
     let bytes = glib::Bytes::from_owned(rgba);
     gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &bytes, (w * 4) as usize).upcast()
 }
@@ -434,7 +531,7 @@ pub fn demo_items() -> Vec<ClipItem> {
         ClipItem {
             id: 1,
             hash: "h1".into(),
-            kind: ClipKind::Text { chars: 84, words: 14, lines: 1 },
+            kind: ClipKind::Text { chars: 78, words: 13, lines: 1 },
             text: "Check Stue-PC Hjemmekino update after 19:00 and sync Felles folder cleanly.".into(),
             preview: "Check Stue-PC Hjemmekino update after 19:00 and sync Felles folder cleanly.".into(),
             html: None,
@@ -491,8 +588,8 @@ pub fn demo_items() -> Vec<ClipItem> {
             id: 4,
             hash: "h4".into(),
             kind: ClipKind::Code { language: "Rust".into(), lines: 3 },
-            text: "pub fn compute_popup_pos(x: i32, y: i32) -> (i32, i32) {\n    (x.clamp(14, 1478), y.clamp(14, 518))\n}".into(),
-            preview: "pub fn compute_popup_pos(x: i32, y: i32) -> (i32, i32) {\n    (x.clamp(14, 1478), y.clamp(14, 518))\n}".into(),
+            text: "pub fn compute_popup_pos(x: i32, y: i32) -> (i32, i32) {\n    // Clamp cleanly inside active monitor\n    (x.clamp(14, 1478), y.clamp(14, 518))\n}".into(),
+            preview: "pub fn compute_popup_pos(x: i32, y: i32) -> (i32, i32) {\n    // Clamp cleanly inside active monitor\n    (x.clamp(14, 1478), y.clamp(14, 518))\n}".into(),
             html: None,
             mime: "text/plain".into(),
             source_app: "code.desktop".into(),

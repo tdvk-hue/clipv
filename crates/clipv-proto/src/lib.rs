@@ -5,6 +5,7 @@ pub mod classify;
 pub mod geometry;
 pub mod ipc;
 pub mod privacy;
+pub mod transform;
 pub mod types;
 
 pub use types::*;

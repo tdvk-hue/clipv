@@ -485,6 +485,27 @@ impl State {
                     Reply::Error { message: "item not found".into() }
                 }
             }
+            Request::UpdateText { id, text } => {
+                if text.trim().is_empty() {
+                    return Reply::Error { message: "empty text".into() };
+                }
+                if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                    if matches!(it.kind, ClipKind::Image { .. }) {
+                        return Reply::Error { message: "cannot edit image text".into() };
+                    }
+                    let (kind, preview) = classify_text(&it.mime, &text);
+                    it.hash = sha256_hex(text.as_bytes());
+                    it.kind = kind;
+                    it.preview = preview;
+                    it.text = text;
+                    it.html = None;
+                    it.used_at = now_secs();
+                    self.persist();
+                    Reply::Ack
+                } else {
+                    Reply::Error { message: "item not found".into() }
+                }
+            }
             Request::Delete { id } => {
                 let before = self.items.len();
                 self.items.retain(|i| i.id != id);
@@ -630,5 +651,14 @@ mod tests {
         }) else { panic!() };
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, pin_id);
+
+        // Edit pin_id from color to URL -> re-classifies cleanly and keeps pin
+        st.handle(Request::UpdateText {
+            id: pin_id,
+            text: "https://example.com/clean".into(),
+        });
+        let Reply::Item { item, .. } = st.handle(Request::GetItem { id: pin_id }) else { panic!() };
+        assert!(item.pinned);
+        assert!(matches!(item.kind, ClipKind::Link { ref domain, .. } if domain == "example.com"));
     }
 }

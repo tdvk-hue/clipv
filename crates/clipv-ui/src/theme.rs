@@ -2,8 +2,8 @@ use clipv_proto::{AppSettings, TagColor, ThemeMode};
 use gtk::prelude::*;
 use gtk::{gdk, gio};
 
-pub const PANEL_W: i32 = 444;
-pub const PANEL_H: i32 = 556;
+pub const PANEL_W: i32 = 448;
+pub const PANEL_H: i32 = 626;
 pub const PANEL_RADIUS: f64 = 20.0;
 
 pub const BASE_CSS: &str = r#"
@@ -12,10 +12,10 @@ window.clipv-popup, window.clipv-popup > * {
 }
 
 .dark-theme .clipv-preview-backdrop {
-  background-image: linear-gradient(135deg, #0b1120 0%, #17153b 50%, #090d16 100%);
+  background-image: linear-gradient(135deg, #090d16 0%, #17153b 52%, #070a12 100%);
 }
 .light-theme .clipv-preview-backdrop {
-  background-image: linear-gradient(135deg, #dbeafe 0%, #e0e7ff 50%, #f1f5f9 100%);
+  background-image: linear-gradient(135deg, #dbeafe 0%, #e0e7ff 52%, #eef2f6 100%);
 }
 
 .clipv-panel {
@@ -26,51 +26,72 @@ window.clipv-popup, window.clipv-popup > * {
 
 /* ==================== DARK THEME ==================== */
 .dark-theme .clipv-panel {
-  background-color: rgba(18, 19, 24, 0.95);
-  background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.0) 32%);
+  background-color: rgba(16, 17, 22, 0.96);
+  background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.0) 30%);
   border: 1px solid rgba(255, 255, 255, 0.11);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.38);
+  box-shadow: 0 26px 68px rgba(0, 0, 0, 0.65), 0 4px 16px rgba(0, 0, 0, 0.42);
 }
 .dark-theme .clipv-panel.glass {
-  background-color: rgba(18, 19, 24, 0.80);
+  background-color: rgba(16, 17, 22, 0.80);
 }
 
-.dark-theme .clipv-title { color: rgba(243, 244, 246, 0.95); font-size: 13px; font-weight: 700; letter-spacing: 0.2px; }
+.dark-theme .clipv-title { color: rgba(243, 244, 246, 0.96); font-size: 13px; font-weight: 700; letter-spacing: 0.15px; }
 .dark-theme .clipv-subtitle { color: rgba(156, 163, 175, 0.80); font-size: 11px; font-weight: 500; }
 
+.dark-theme .mode-switcher {
+  background-color: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  padding: 2px;
+}
+.dark-theme .mode-btn {
+  min-height: 24px; padding: 2px 9px;
+  border-radius: 8px;
+  font-size: 11px; font-weight: 600;
+  color: rgba(209, 213, 219, 0.72);
+  background: transparent; border: none; box-shadow: none;
+}
+.dark-theme .mode-btn:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.06); }
+.dark-theme .mode-btn.active {
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
 .dark-theme entry.clipv-search {
-  min-height: 38px;
+  min-height: 36px;
   padding: 0 12px;
-  border-radius: 13px;
+  border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.10);
-  background-color: rgba(255, 255, 255, 0.06);
+  background-color: rgba(255, 255, 255, 0.055);
   color: rgba(243, 244, 246, 0.96);
-  font-size: 13.5px;
+  font-size: 13px;
   caret-color: #60A5FA;
   box-shadow: none;
   outline: none;
 }
 .dark-theme entry.clipv-search:focus-within {
   border-color: rgba(96, 165, 250, 0.55);
-  background-color: rgba(255, 255, 255, 0.085);
+  background-color: rgba(255, 255, 255, 0.08);
 }
 
-.dark-theme .icon-btn {
-  min-width: 30px; min-height: 30px; padding: 0 8px;
-  border-radius: 10px;
-  background-color: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  color: rgba(229, 231, 235, 0.85);
+.dark-theme button.icon-btn {
+  min-width: 28px; min-height: 28px; padding: 0 6px;
+  border-radius: 9px;
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  color: rgba(209, 213, 219, 0.78);
   box-shadow: none;
 }
-.dark-theme .icon-btn:hover {
-  background-color: rgba(255, 255, 255, 0.12);
+.dark-theme button.icon-btn:hover {
+  background-color: rgba(255, 255, 255, 0.10);
   color: #ffffff;
 }
-.dark-theme .icon-btn.paused {
+.dark-theme button.icon-btn.paused {
   background-color: rgba(245, 158, 11, 0.22);
   border-color: rgba(251, 191, 36, 0.45);
   color: #FCD34D;
+  padding: 0 9px;
 }
 
 .dark-theme .filter-pill {
@@ -93,23 +114,23 @@ window.clipv-popup, window.clipv-popup > * {
 }
 
 .dark-theme .clip-card {
-  background-color: rgba(255, 255, 255, 0.045);
+  background-color: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.075);
   border-radius: 13px;
-  padding: 8px 11px;
+  padding: 8px 10px;
   transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 .dark-theme .clip-card:hover {
-  background-color: rgba(255, 255, 255, 0.082);
+  background-color: rgba(255, 255, 255, 0.078);
   border-color: rgba(255, 255, 255, 0.14);
 }
 .dark-theme .clip-card.selected {
   background-color: rgba(96, 165, 250, 0.14);
   border-color: rgba(96, 165, 250, 0.52);
-  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.18), 0 4px 16px rgba(37, 99, 235, 0.12);
 }
 
-.dark-theme .clip-text { color: rgba(243, 244, 246, 0.94); font-size: 13px; }
+.dark-theme .clip-text { color: rgba(243, 244, 246, 0.95); font-size: 13px; }
 .dark-theme .clip-meta { color: rgba(156, 163, 175, 0.78); font-size: 11px; font-weight: 500; }
 .dark-theme .clip-index {
   color: rgba(156, 163, 175, 0.65);
@@ -131,9 +152,9 @@ window.clipv-popup, window.clipv-popup > * {
 
 .dark-theme .code-box {
   background-color: rgba(0, 0, 0, 0.34);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.075);
   border-radius: 8px;
-  padding: 7px 9px;
+  padding: 6px 9px;
   font-family: monospace;
   font-size: 11.5px;
   color: rgba(226, 232, 240, 0.92);
@@ -148,30 +169,31 @@ window.clipv-popup, window.clipv-popup > * {
 }
 .dark-theme .color-chip:hover { background-color: rgba(255, 255, 255, 0.16); }
 
-.dark-theme .card-act {
+/* Calm ghost action buttons */
+.dark-theme button.card-act {
   min-width: 24px; min-height: 24px; padding: 0 5px;
   border-radius: 7px;
-  background-color: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: rgba(209, 213, 219, 0.82);
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  color: rgba(209, 213, 219, 0.75);
   font-size: 11px;
   box-shadow: none;
 }
-.dark-theme .card-act:hover { background-color: rgba(255, 255, 255, 0.15); color: #ffffff; }
-.dark-theme .card-act.pinned {
-  background-color: rgba(245, 158, 11, 0.24);
-  border-color: rgba(251, 191, 36, 0.50);
+.dark-theme button.card-act:hover { background-color: rgba(255, 255, 255, 0.12); color: #ffffff; }
+.dark-theme button.card-act.pinned {
+  background-color: rgba(245, 158, 11, 0.22);
+  border-color: rgba(251, 191, 36, 0.48);
   color: #FCD34D;
 }
-.dark-theme .card-act.danger:hover {
-  background-color: rgba(239, 68, 68, 0.35);
-  border-color: rgba(248, 113, 113, 0.50);
+.dark-theme button.card-act.danger:hover {
+  background-color: rgba(239, 68, 68, 0.30);
   color: #FECACA;
 }
 
 .dark-theme .footer-bar {
   border-top: 1px solid rgba(255, 255, 255, 0.08);
-  padding-top: 8px; margin-top: 6px;
+  padding-top: 8px; margin-top: 4px;
 }
 .dark-theme .footer-hint { color: rgba(156, 163, 175, 0.72); font-size: 11px; }
 .dark-theme .clear-btn {
@@ -184,28 +206,76 @@ window.clipv-popup, window.clipv-popup > * {
 }
 .dark-theme .clear-btn:hover { background-color: rgba(239, 68, 68, 0.25); color: #FCA5A5; border-color: rgba(248, 113, 113, 0.35); }
 
+.dark-theme .emoji-tile {
+  min-width: 44px; min-height: 44px; padding: 4px;
+  border-radius: 11px;
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid transparent;
+  font-size: 20px;
+  box-shadow: none;
+}
+.dark-theme .emoji-tile:hover {
+  background-color: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+.dark-theme .emoji-tile.selected {
+  background-color: rgba(96, 165, 250, 0.20);
+  border-color: rgba(96, 165, 250, 0.55);
+}
+
+.dark-theme .editor-scroll {
+  border-radius: 12px;
+  background-color: rgba(0, 0, 0, 0.30);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.dark-theme textview.editor-view, .dark-theme textview.editor-view text {
+  background: transparent;
+  color: rgba(243, 244, 246, 0.95);
+  font-size: 13px;
+}
+
 /* ==================== LIGHT THEME ==================== */
 .light-theme .clipv-panel {
   background-color: rgba(250, 251, 253, 0.96);
-  background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.75), rgba(255, 255, 255, 0.0) 34%);
+  background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.80), rgba(255, 255, 255, 0.0) 32%);
   border: 1px solid rgba(15, 23, 42, 0.11);
   box-shadow: 0 22px 54px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.08);
 }
 .light-theme .clipv-panel.glass {
-  background-color: rgba(249, 250, 252, 0.84);
+  background-color: rgba(249, 250, 252, 0.86);
 }
 
-.light-theme .clipv-title { color: #0F172A; font-size: 13px; font-weight: 700; letter-spacing: 0.2px; }
+.light-theme .clipv-title { color: #0F172A; font-size: 13px; font-weight: 700; letter-spacing: 0.15px; }
 .light-theme .clipv-subtitle { color: #64748B; font-size: 11px; font-weight: 500; }
 
-.light-theme entry.clipv-search {
-  min-height: 38px;
-  padding: 0 12px;
-  border-radius: 13px;
-  border: 1px solid rgba(15, 23, 42, 0.12);
-  background-color: rgba(255, 255, 255, 0.78);
+.light-theme .mode-switcher {
+  background-color: rgba(15, 23, 42, 0.05);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 10px;
+  padding: 2px;
+}
+.light-theme .mode-btn {
+  min-height: 24px; padding: 2px 9px;
+  border-radius: 8px;
+  font-size: 11px; font-weight: 600;
+  color: #475569;
+  background: transparent; border: none; box-shadow: none;
+}
+.light-theme .mode-btn:hover { color: #0F172A; background-color: rgba(15, 23, 42, 0.05); }
+.light-theme .mode-btn.active {
+  background-color: #ffffff;
   color: #0F172A;
-  font-size: 13.5px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.light-theme entry.clipv-search {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background-color: rgba(255, 255, 255, 0.85);
+  color: #0F172A;
+  font-size: 13px;
   caret-color: #2563EB;
   box-shadow: none;
   outline: none;
@@ -215,19 +285,21 @@ window.clipv-popup, window.clipv-popup > * {
   background-color: #ffffff;
 }
 
-.light-theme .icon-btn {
-  min-width: 30px; min-height: 30px; padding: 0 8px;
-  border-radius: 10px;
-  background-color: rgba(15, 23, 42, 0.05);
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  color: #334155;
+.light-theme button.icon-btn {
+  min-width: 28px; min-height: 28px; padding: 0 6px;
+  border-radius: 9px;
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  color: #475569;
   box-shadow: none;
 }
-.light-theme .icon-btn:hover { background-color: rgba(15, 23, 42, 0.10); color: #0F172A; }
-.light-theme .icon-btn.paused {
+.light-theme button.icon-btn:hover { background-color: rgba(15, 23, 42, 0.08); color: #0F172A; }
+.light-theme button.icon-btn.paused {
   background-color: rgba(245, 158, 11, 0.18);
   border-color: rgba(217, 119, 6, 0.42);
   color: #B45309;
+  padding: 0 9px;
 }
 
 .light-theme .filter-pill {
@@ -247,20 +319,21 @@ window.clipv-popup, window.clipv-popup > * {
 }
 
 .light-theme .clip-card {
-  background-color: rgba(255, 255, 255, 0.72);
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  background-color: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(15, 23, 42, 0.085);
   border-radius: 13px;
-  padding: 8px 11px;
+  padding: 8px 10px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
   transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 .light-theme .clip-card:hover {
-  background-color: rgba(255, 255, 255, 0.94);
+  background-color: #ffffff;
   border-color: rgba(15, 23, 42, 0.16);
 }
 .light-theme .clip-card.selected {
-  background-color: rgba(239, 246, 255, 0.95);
+  background-color: rgba(239, 246, 255, 0.96);
   border-color: rgba(37, 99, 235, 0.50);
-  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.14);
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.14), 0 3px 10px rgba(37, 99, 235, 0.08);
 }
 
 .light-theme .clip-text { color: #0F172A; font-size: 13px; }
@@ -287,7 +360,7 @@ window.clipv-popup, window.clipv-popup > * {
   background-color: rgba(15, 23, 42, 0.045);
   border: 1px solid rgba(15, 23, 42, 0.09);
   border-radius: 8px;
-  padding: 7px 9px;
+  padding: 6px 9px;
   font-family: monospace;
   font-size: 11.5px;
   color: #1E293B;
@@ -295,37 +368,37 @@ window.clipv-popup, window.clipv-popup > * {
 .light-theme .color-chip {
   min-height: 20px; padding: 1px 7px; border-radius: 6px;
   font-family: monospace; font-size: 11px; font-weight: 600;
-  background-color: rgba(15, 23, 42, 0.06);
+  background-color: rgba(15, 23, 42, 0.055);
   border: 1px solid rgba(15, 23, 42, 0.10);
   color: #1E293B;
   box-shadow: none;
 }
-.light-theme .color-chip:hover { background-color: rgba(15, 23, 42, 0.12); }
+.light-theme .color-chip:hover { background-color: rgba(15, 23, 42, 0.11); }
 
-.light-theme .card-act {
+.light-theme button.card-act {
   min-width: 24px; min-height: 24px; padding: 0 5px;
   border-radius: 7px;
-  background-color: rgba(15, 23, 42, 0.05);
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
   color: #475569;
   font-size: 11px;
   box-shadow: none;
 }
-.light-theme .card-act:hover { background-color: rgba(15, 23, 42, 0.12); color: #0F172A; }
-.light-theme .card-act.pinned {
+.light-theme button.card-act:hover { background-color: rgba(15, 23, 42, 0.09); color: #0F172A; }
+.light-theme button.card-act.pinned {
   background-color: rgba(245, 158, 11, 0.18);
   border-color: rgba(217, 119, 6, 0.42);
   color: #B45309;
 }
-.light-theme .card-act.danger:hover {
-  background-color: rgba(239, 68, 68, 0.16);
-  border-color: rgba(220, 38, 38, 0.35);
+.light-theme button.card-act.danger:hover {
+  background-color: rgba(239, 68, 68, 0.14);
   color: #B91C1C;
 }
 
 .light-theme .footer-bar {
   border-top: 1px solid rgba(15, 23, 42, 0.08);
-  padding-top: 8px; margin-top: 6px;
+  padding-top: 8px; margin-top: 4px;
 }
 .light-theme .footer-hint { color: #64748B; font-size: 11px; }
 .light-theme .clear-btn {
@@ -338,11 +411,45 @@ window.clipv-popup, window.clipv-popup > * {
 }
 .light-theme .clear-btn:hover { background-color: rgba(239, 68, 68, 0.14); color: #B91C1C; border-color: rgba(220, 38, 38, 0.35); }
 
+.light-theme .emoji-tile {
+  min-width: 44px; min-height: 44px; padding: 4px;
+  border-radius: 11px;
+  background-color: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  font-size: 20px;
+  box-shadow: none;
+}
+.light-theme .emoji-tile:hover {
+  background-color: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+.light-theme .emoji-tile.selected {
+  background-color: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.light-theme .editor-scroll {
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(15, 23, 42, 0.11);
+}
+.light-theme textview.editor-view, .light-theme textview.editor-view text {
+  background: transparent;
+  color: #0F172A;
+  font-size: 13px;
+}
+
 /* ==================== SHARED CONTROLS ==================== */
 .card-actions { opacity: 0.0; transition: opacity 100ms ease-out; }
 .clip-card:hover .card-actions,
 .clip-card.selected .card-actions,
 .clip-card.has-pin .card-actions { opacity: 1.0; }
+
+.tag-accent {
+  min-width: 3px;
+  border-radius: 3px;
+  margin-right: 2px;
+}
 
 .color-swatch {
   min-width: 38px; min-height: 38px;
@@ -369,6 +476,16 @@ window.clipv-popup, window.clipv-popup > * {
   border-radius: 10px;
   border: 1px solid rgba(128, 128, 128, 0.22);
 }
+.img-overlay-pill {
+  margin: 6px;
+  padding: 2px 7px;
+  border-radius: 7px;
+  background-color: rgba(10, 12, 18, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(248, 250, 252, 0.94);
+  font-size: 10.5px;
+  font-weight: 600;
+}
 
 .card-tag-menu {
   background: transparent;
@@ -380,27 +497,40 @@ window.clipv-popup, window.clipv-popup > * {
 .dark-theme .card-tag-menu > button {
   min-width: 24px; min-height: 24px; padding: 0 5px;
   border-radius: 7px;
-  background-color: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: rgba(209, 213, 219, 0.82);
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  color: rgba(209, 213, 219, 0.75);
   font-size: 11px;
   box-shadow: none;
 }
-.dark-theme .card-tag-menu > button:hover { background-color: rgba(255, 255, 255, 0.15); color: #ffffff; }
+.dark-theme .card-tag-menu > button:hover { background-color: rgba(255, 255, 255, 0.12); color: #ffffff; }
 .light-theme .card-tag-menu > button {
   min-width: 24px; min-height: 24px; padding: 0 5px;
   border-radius: 7px;
-  background-color: rgba(15, 23, 42, 0.05);
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  background-color: transparent;
+  background-image: none;
+  border: 1px solid transparent;
   color: #475569;
   font-size: 11px;
   box-shadow: none;
 }
-.light-theme .card-tag-menu > button:hover { background-color: rgba(15, 23, 42, 0.12); color: #0F172A; }
+.light-theme .card-tag-menu > button:hover { background-color: rgba(15, 23, 42, 0.09); color: #0F172A; }
+
+.primary-pill {
+  min-height: 28px; padding: 2px 13px;
+  border-radius: 999px;
+  font-size: 11.5px; font-weight: 700;
+  background-color: #2563EB;
+  color: #ffffff;
+  border: none;
+  box-shadow: none;
+}
+.primary-pill:hover { background-color: #1D4ED8; }
 
 .confirm-bar {
   padding: 6px 10px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   border-radius: 10px;
   background-color: rgba(239, 68, 68, 0.12);
   border: 1px solid rgba(239, 68, 68, 0.28);
@@ -409,7 +539,7 @@ window.clipv-popup, window.clipv-popup > * {
 .toast-pill {
   padding: 4px 12px;
   border-radius: 999px;
-  background-color: rgba(37, 99, 235, 0.90);
+  background-color: rgba(37, 99, 235, 0.92);
   color: #ffffff;
   font-size: 11.5px;
   font-weight: 600;
@@ -424,7 +554,7 @@ pub fn dynamic_css(settings: &AppSettings, is_dark: bool) -> String {
     let mut css = String::new();
     if is_dark {
         css.push_str(&format!(
-            ".dark-theme .clipv-panel.glass {{ background-color: rgba(20, 21, 26, {op:.3}); }}\n"
+            ".dark-theme .clipv-panel.glass {{ background-color: rgba(16, 17, 22, {op:.3}); }}\n"
         ));
     } else {
         let light_op = (op + 0.08).clamp(0.55, 0.98);

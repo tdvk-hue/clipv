@@ -3,207 +3,448 @@ use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub fn open_settings_window(
-    app: &gtk::Application,
-    current: AppSettings,
-    on_save: impl Fn(AppSettings) + 'static,
-    on_clear_unpinned: impl Fn() + 'static,
-    on_wipe_all: impl Fn() + 'static,
-) {
+pub struct SettingsCallbacks {
+    pub on_back: Rc<dyn Fn()>,
+    pub on_save: Rc<dyn Fn(AppSettings)>,
+    pub on_clear_unpinned: Rc<dyn Fn()>,
+    pub on_wipe_all: Rc<dyn Fn()>,
+    pub on_toast: Rc<dyn Fn(String)>,
+}
+
+pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::Box {
     let state = Rc::new(RefCell::new(current));
-    let on_save = Rc::new(on_save);
 
-    let win = gtk::Window::builder()
-        .application(app)
-        .title("ClipV Settings")
-        .default_width(440)
-        .resizable(false)
-        .build();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    root.set_vexpand(true);
 
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    root.set_margin_top(18);
-    root.set_margin_bottom(18);
-    root.set_margin_start(18);
-    root.set_margin_end(18);
+    // Top bar: Ghost Back + Settings title
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    top.set_valign(gtk::Align::Center);
 
-    let header = gtk::Label::builder()
-        .label("ClipV Preferences")
+    let back_btn = gtk::Button::from_icon_name("go-previous-symbolic");
+    back_btn.add_css_class("icon-btn");
+    back_btn.set_tooltip_text(Some("Back to clipboard (Esc)"));
+    {
+        let f = Rc::clone(&cb.on_back);
+        back_btn.connect_clicked(move |_| f());
+    }
+    top.append(&back_btn);
+
+    let title_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    title_col.set_hexpand(true);
+    let title = gtk::Label::builder().label("Settings").xalign(0.0).build();
+    title.add_css_class("clipv-title");
+    let sub = gtk::Label::builder()
+        .label("Saved automatically · Encrypted locally")
         .xalign(0.0)
         .build();
-    header.add_css_class("clipv-title");
-    root.append(&header);
+    sub.add_css_class("clipv-subtitle");
+    title_col.append(&title);
+    title_col.append(&sub);
+    top.append(&title_col);
+    root.append(&top);
 
-    // Theme selector
-    let theme_row = row("Appearance");
-    let theme_dd = gtk::DropDown::from_strings(&["Follow System", "Dark", "Light"]);
-    theme_dd.set_selected(match state.borrow().theme {
-        ThemeMode::System => 0,
-        ThemeMode::Dark => 1,
-        ThemeMode::Light => 2,
-    });
-    {
-        let st = Rc::clone(&state);
-        let cb = Rc::clone(&on_save);
-        theme_dd.connect_selected_notify(move |dd| {
-            st.borrow_mut().theme = match dd.selected() {
-                1 => ThemeMode::Dark,
-                2 => ThemeMode::Light,
-                _ => ThemeMode::System,
-            };
-            cb(st.borrow().clone());
-        });
-    }
-    theme_row.append(&theme_dd);
-    root.append(&theme_row);
-
-    // Popup anchor mode
-    let pos_row = row("Open position");
-    let pos_dd = gtk::DropDown::from_strings(&["Smart (Caret → Cursor)", "Mouse Cursor", "Screen Center"]);
-    pos_dd.set_selected(match state.borrow().anchor_mode {
-        AnchorMode::Smart => 0,
-        AnchorMode::Pointer => 1,
-        AnchorMode::Center => 2,
-    });
-    {
-        let st = Rc::clone(&state);
-        let cb = Rc::clone(&on_save);
-        pos_dd.connect_selected_notify(move |dd| {
-            st.borrow_mut().anchor_mode = match dd.selected() {
-                1 => AnchorMode::Pointer,
-                2 => AnchorMode::Center,
-                _ => AnchorMode::Smart,
-            };
-            cb(st.borrow().clone());
-        });
-    }
-    pos_row.append(&pos_dd);
-    root.append(&pos_row);
-
-    // Auto-paste toggle
-    let paste_row = row("Paste immediately when item is chosen");
-    let paste_sw = gtk::Switch::builder()
-        .active(state.borrow().auto_paste)
-        .valign(gtk::Align::Center)
+    // Scrollable grouped preference cards
+    let scroller = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
         .build();
-    {
-        let st = Rc::clone(&state);
-        let cb = Rc::clone(&on_save);
-        paste_sw.connect_state_set(move |_, active| {
-            st.borrow_mut().auto_paste = active;
-            cb(st.borrow().clone());
-            gtk::glib::Propagation::Proceed
-        });
-    }
-    paste_row.append(&paste_sw);
-    root.append(&paste_row);
 
-    // Frosted glass toggle
-    let glass_row = row("Frosted glass background blur");
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    body.set_margin_bottom(4);
+
+    // ==================== APPEARANCE ====================
+    body.append(&eyebrow("APPEARANCE"));
+    let app_group = pref_group();
+
+    // Row 1: Theme segmented pill (Auto | Dark | Light)
+    let theme_row = pref_row("Theme", Some("Matches GNOME by default"), false);
+    let theme_seg = segmented(
+        &["Auto", "Dark", "Light"],
+        match state.borrow().theme {
+            ThemeMode::System => 0,
+            ThemeMode::Dark => 1,
+            ThemeMode::Light => 2,
+        },
+        {
+            let st = Rc::clone(&state);
+            let save = Rc::clone(&cb.on_save);
+            move |idx| {
+                st.borrow_mut().theme = match idx {
+                    1 => ThemeMode::Dark,
+                    2 => ThemeMode::Light,
+                    _ => ThemeMode::System,
+                };
+                save(st.borrow().clone());
+            }
+        },
+    );
+    theme_row.append(&theme_seg);
+    app_group.append(&theme_row);
+
+    // Row 2: Frosted glass switch
+    let glass_row = pref_row("Frosted glass", Some("Blur desktop behind card"), true);
     let glass_sw = gtk::Switch::builder()
         .active(state.borrow().glass_enabled)
         .valign(gtk::Align::Center)
         .build();
+    glass_sw.add_css_class("clipv-switch");
     {
         let st = Rc::clone(&state);
-        let cb = Rc::clone(&on_save);
+        let save = Rc::clone(&cb.on_save);
         glass_sw.connect_state_set(move |_, active| {
             st.borrow_mut().glass_enabled = active;
-            cb(st.borrow().clone());
+            save(st.borrow().clone());
             gtk::glib::Propagation::Proceed
         });
     }
     glass_row.append(&glass_sw);
-    root.append(&glass_row);
+    app_group.append(&glass_row);
 
-    // Panel opacity slider
-    let op_row = row("Panel opacity");
+    // Row 3: Panel opacity slider + % pill
+    let op_row = pref_row("Panel opacity", None, true);
+    let op_pct = gtk::Label::new(Some(&format!("{}%", (state.borrow().panel_opacity * 100.0).round() as i32)));
+    op_pct.add_css_class("value-pill");
+    op_pct.set_valign(gtk::Align::Center);
     let op_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.50, 0.98, 0.02);
-    op_scale.set_width_request(180);
+    op_scale.add_css_class("clipv-scale");
+    op_scale.set_width_request(132);
+    op_scale.set_valign(gtk::Align::Center);
     op_scale.set_value(state.borrow().panel_opacity);
     {
         let st = Rc::clone(&state);
-        let cb = Rc::clone(&on_save);
+        let save = Rc::clone(&cb.on_save);
+        let pct_lbl = op_pct.clone();
         op_scale.connect_value_changed(move |sc| {
-            st.borrow_mut().panel_opacity = sc.value();
-            cb(st.borrow().clone());
+            let v = sc.value();
+            pct_lbl.set_text(&format!("{}%", (v * 100.0).round() as i32));
+            st.borrow_mut().panel_opacity = v;
+            save(st.borrow().clone());
         });
     }
     op_row.append(&op_scale);
-    root.append(&op_row);
+    op_row.append(&op_pct);
+    app_group.append(&op_row);
 
-    // History limit
-    let limit_row = row("Max unpinned history items");
-    let limit_spin = gtk::SpinButton::with_range(25.0, 1000.0, 25.0);
-    limit_spin.set_value(state.borrow().max_items as f64);
-    {
-        let st = Rc::clone(&state);
-        let cb = Rc::clone(&on_save);
-        limit_spin.connect_value_changed(move |sp| {
-            st.borrow_mut().max_items = sp.value() as usize;
-            cb(st.borrow().clone());
-        });
-    }
-    limit_row.append(&limit_spin);
-    root.append(&limit_row);
+    body.append(&app_group);
 
-    // Ignored apps
-    let ign_lbl = gtk::Label::builder()
-        .label("Ignored apps (comma-separated, never recorded)")
-        .xalign(0.0)
+    // ==================== BEHAVIOR ====================
+    body.append(&eyebrow("BEHAVIOR"));
+    let beh_group = pref_group();
+
+    let pos_row = pref_row("Open at", Some("Where Win + V pops up"), false);
+    let pos_seg = segmented(
+        &["Smart", "Cursor", "Center"],
+        match state.borrow().anchor_mode {
+            AnchorMode::Smart => 0,
+            AnchorMode::Pointer => 1,
+            AnchorMode::Center => 2,
+        },
+        {
+            let st = Rc::clone(&state);
+            let save = Rc::clone(&cb.on_save);
+            move |idx| {
+                st.borrow_mut().anchor_mode = match idx {
+                    1 => AnchorMode::Pointer,
+                    2 => AnchorMode::Center,
+                    _ => AnchorMode::Smart,
+                };
+                save(st.borrow().clone());
+            }
+        },
+    );
+    pos_row.append(&pos_seg);
+    beh_group.append(&pos_row);
+
+    let paste_row = pref_row("Paste immediately", Some("Insert directly on click or Enter"), true);
+    let paste_sw = gtk::Switch::builder()
+        .active(state.borrow().auto_paste)
+        .valign(gtk::Align::Center)
         .build();
-    ign_lbl.add_css_class("clip-meta");
-    root.append(&ign_lbl);
-
-    let ign_entry = gtk::Entry::new();
-    ign_entry.set_text(&state.borrow().ignored_apps.join(", "));
+    paste_sw.add_css_class("clipv-switch");
     {
         let st = Rc::clone(&state);
-        let cb = Rc::clone(&on_save);
-        ign_entry.connect_changed(move |e| {
-            st.borrow_mut().ignored_apps = e
-                .text()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            cb(st.borrow().clone());
+        let save = Rc::clone(&cb.on_save);
+        paste_sw.connect_state_set(move |_, active| {
+            st.borrow_mut().auto_paste = active;
+            save(st.borrow().clone());
+            gtk::glib::Propagation::Proceed
         });
     }
-    root.append(&ign_entry);
+    paste_row.append(&paste_sw);
+    beh_group.append(&paste_row);
 
-    // Data actions
-    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
-    root.append(&sep);
-
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let clear_btn = gtk::Button::with_label("Clear unpinned");
-    clear_btn.connect_clicked(move |_| on_clear_unpinned());
-    let wipe_btn = gtk::Button::with_label("Wipe all history");
-    wipe_btn.add_css_class("destructive-action");
-    let wipe_armed = Rc::new(RefCell::new(false));
-    let on_wipe_all = Rc::new(on_wipe_all);
-    wipe_btn.connect_clicked(move |b| {
-        let mut armed = wipe_armed.borrow_mut();
-        if !*armed {
-            *armed = true;
-            b.set_label("Click again to wipe all");
-        } else {
-            *armed = false;
-            b.set_label("Wiped");
-            on_wipe_all();
+    let lim_row = pref_row("History limit", Some("Pinned items are always kept"), true);
+    let limits = [100usize, 250, 500, 1000];
+    let cur_lim = state.borrow().max_items;
+    let lim_idx = limits
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, v)| v.abs_diff(cur_lim))
+        .map(|(i, _)| i)
+        .unwrap_or(1);
+    let lim_seg = segmented(&["100", "250", "500", "1000"], lim_idx, {
+        let st = Rc::clone(&state);
+        let save = Rc::clone(&cb.on_save);
+        move |idx| {
+            st.borrow_mut().max_items = limits[idx];
+            save(st.borrow().clone());
         }
     });
-    actions.append(&clear_btn);
-    actions.append(&wipe_btn);
-    root.append(&actions);
+    lim_row.append(&lim_seg);
+    beh_group.append(&lim_row);
 
-    win.set_child(Some(&root));
-    win.present();
+    body.append(&beh_group);
+
+    // ==================== PRIVACY ====================
+    body.append(&eyebrow("PRIVACY"));
+    let priv_group = pref_group();
+    let priv_inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    priv_inner.add_css_class("pref-row");
+
+    let ign_title = gtk::Label::builder().label("Ignored apps").xalign(0.0).build();
+    ign_title.add_css_class("pref-row-title");
+    let ign_sub = gtk::Label::builder()
+        .label("Copies from these password & secret apps are never recorded")
+        .xalign(0.0)
+        .build();
+    ign_sub.add_css_class("pref-row-sub");
+    priv_inner.append(&ign_title);
+    priv_inner.append(&ign_sub);
+
+    let chips_flow = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .row_spacing(5)
+        .column_spacing(5)
+        .build();
+
+    let rebuild_chips: Rc<dyn Fn()> = {
+        let flow = chips_flow.clone();
+        let st = Rc::clone(&state);
+        let save = Rc::clone(&cb.on_save);
+        Rc::new(move || {
+            rebuild_app_chips(&flow, &st, &save);
+        })
+    };
+    rebuild_chips();
+    priv_inner.append(&chips_flow);
+
+    let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let add_entry = gtk::Entry::builder()
+        .placeholder_text("Add app name to ignore…")
+        .hexpand(true)
+        .build();
+    add_entry.add_css_class("app-add-entry");
+    let add_btn = gtk::Button::with_label("Add");
+    add_btn.add_css_class("secondary-pill");
+
+    let do_add = {
+        let entry = add_entry.clone();
+        let st = Rc::clone(&state);
+        let save = Rc::clone(&cb.on_save);
+        let flow = chips_flow.clone();
+        Rc::new(move || {
+            let val = entry.text().trim().to_ascii_lowercase();
+            if val.is_empty() {
+                return;
+            }
+            {
+                let mut s = st.borrow_mut();
+                if !s.ignored_apps.iter().any(|a| a.eq_ignore_ascii_case(&val)) {
+                    s.ignored_apps.push(val);
+                    save(s.clone());
+                }
+            }
+            entry.set_text("");
+            rebuild_app_chips(&flow, &st, &save);
+        })
+    };
+    {
+        let f = Rc::clone(&do_add);
+        add_btn.connect_clicked(move |_| f());
+    }
+    {
+        let f = Rc::clone(&do_add);
+        add_entry.connect_activate(move |_| f());
+    }
+    add_row.append(&add_entry);
+    add_row.append(&add_btn);
+    priv_inner.append(&add_row);
+
+    priv_group.append(&priv_inner);
+    body.append(&priv_group);
+
+    // ==================== DATA ====================
+    body.append(&eyebrow("DATA"));
+    let data_group = pref_group();
+    let data_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    data_row.add_css_class("pref-row");
+
+    let clear_btn = gtk::Button::with_label("Clear unpinned");
+    clear_btn.add_css_class("secondary-pill");
+    clear_btn.set_hexpand(true);
+    {
+        let clr = Rc::clone(&cb.on_clear_unpinned);
+        let toast = Rc::clone(&cb.on_toast);
+        clear_btn.connect_clicked(move |_| {
+            clr();
+            toast("Cleared unpinned clips".into());
+        });
+    }
+
+    let wipe_btn = gtk::Button::with_label("Wipe all history");
+    wipe_btn.add_css_class("danger-pill");
+    wipe_btn.set_hexpand(true);
+    let armed = Rc::new(RefCell::new(false));
+    {
+        let wipe = Rc::clone(&cb.on_wipe_all);
+        let toast = Rc::clone(&cb.on_toast);
+        let armed_ref = Rc::clone(&armed);
+        wipe_btn.connect_clicked(move |b| {
+            let mut is_armed = armed_ref.borrow_mut();
+            if !*is_armed {
+                *is_armed = true;
+                b.add_css_class("armed");
+                b.set_label("Confirm wipe all?");
+            } else {
+                *is_armed = false;
+                b.remove_css_class("armed");
+                b.set_label("Wipe all history");
+                wipe();
+                toast("Wiped all history".into());
+            }
+        });
+    }
+
+    data_row.append(&clear_btn);
+    data_row.append(&wipe_btn);
+    data_group.append(&data_row);
+    body.append(&data_group);
+
+    scroller.set_child(Some(&body));
+    root.append(&scroller);
+    root
 }
 
-fn row(title: &str) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let l = gtk::Label::builder().label(title).xalign(0.0).hexpand(true).build();
-    b.append(&l);
+fn rebuild_app_chips(
+    flow: &gtk::FlowBox,
+    state: &Rc<RefCell<AppSettings>>,
+    save: &Rc<dyn Fn(AppSettings)>,
+) {
+    while let Some(ch) = flow.first_child() {
+        flow.remove(&ch);
+    }
+    let apps = state.borrow().ignored_apps.clone();
+    for app in apps {
+        let chip = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        chip.add_css_class("app-chip");
+
+        let lbl = gtk::Label::new(Some(&pretty_app_name(&app)));
+        let del = gtk::Button::with_label("×");
+        del.add_css_class("app-chip-del");
+        del.set_tooltip_text(Some("Stop ignoring this app"));
+
+        let st = Rc::clone(state);
+        let sv = Rc::clone(save);
+        let fl = flow.clone();
+        let target = app.clone();
+        del.connect_clicked(move |_| {
+            {
+                let mut s = st.borrow_mut();
+                s.ignored_apps.retain(|a| a != &target);
+                sv(s.clone());
+            }
+            rebuild_app_chips(&fl, &st, &sv);
+        });
+
+        chip.append(&lbl);
+        chip.append(&del);
+        flow.insert(&chip, -1);
+    }
+}
+
+fn pretty_app_name(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "bitwarden" => "Bitwarden".into(),
+        "keepassxc" => "KeePassXC".into(),
+        "1password" => "1Password".into(),
+        "seahorse" => "Seahorse".into(),
+        "enpass" => "Enpass".into(),
+        "dashlane" => "Dashlane".into(),
+        "proton-pass" | "protonpass" => "Proton Pass".into(),
+        "vaultwarden" => "Vaultwarden".into(),
+        other => other.to_string(),
+    }
+}
+
+fn eyebrow(text: &str) -> gtk::Label {
+    let l = gtk::Label::builder().label(text).xalign(0.0).build();
+    l.add_css_class("pref-eyebrow");
+    l
+}
+
+fn pref_group() -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    b.add_css_class("pref-group");
     b
+}
+
+fn pref_row(title: &str, subtitle: Option<&str>, sep: bool) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    row.add_css_class("pref-row");
+    if sep {
+        row.add_css_class("pref-row-sep");
+    }
+    row.set_valign(gtk::Align::Center);
+
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+    col.set_hexpand(true);
+    col.set_valign(gtk::Align::Center);
+
+    let t = gtk::Label::builder().label(title).xalign(0.0).build();
+    t.add_css_class("pref-row-title");
+    col.append(&t);
+
+    if let Some(sub) = subtitle {
+        let s = gtk::Label::builder().label(sub).xalign(0.0).build();
+        s.add_css_class("pref-row-sub");
+        col.append(&s);
+    }
+
+    row.append(&col);
+    row
+}
+
+fn segmented(labels: &[&str], active_idx: usize, on_pick: impl Fn(usize) + 'static) -> gtk::Box {
+    let group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    group.add_css_class("seg-group");
+    group.set_valign(gtk::Align::Center);
+
+    let buttons: Rc<RefCell<Vec<gtk::Button>>> = Rc::new(RefCell::new(Vec::new()));
+    let cb = Rc::new(on_pick);
+
+    for (idx, label) in labels.iter().enumerate() {
+        let btn = gtk::Button::with_label(label);
+        btn.add_css_class("seg-btn");
+        if idx == active_idx {
+            btn.add_css_class("active");
+        }
+        let all = Rc::clone(&buttons);
+        let f = Rc::clone(&cb);
+        btn.connect_clicked(move |_| {
+            for (i, b) in all.borrow().iter().enumerate() {
+                if i == idx {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+            f(idx);
+        });
+        buttons.borrow_mut().push(btn.clone());
+        group.append(&btn);
+    }
+
+    group
 }

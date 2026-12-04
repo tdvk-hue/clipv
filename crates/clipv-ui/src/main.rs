@@ -7,10 +7,11 @@ mod shell;
 mod theme;
 
 use cards::{CardCallbacks, build_card, demo_items, sample_preview_texture};
-use clipv_proto::geometry::{compute_popup_pos, scale_anchor_to_window};
+use clipv_proto::geometry::{compute_popup_pos, is_valid_anchor, scale_anchor_to_window};
 use clipv_proto::ipc::{Client, Reply, Request};
 use clipv_proto::{
-    AnchorPos, AnchorSource, AppSettings, ClipId, ClipItem, ClipKind, FilterKind, TagColor,
+    AnchorMode, AnchorPos, AnchorSource, AppSettings, ClipId, ClipItem, ClipKind, FilterKind,
+    TagColor,
 };
 use editor::{EditorCallbacks, build_editor_view};
 use emoji::EmojiCategory;
@@ -31,16 +32,18 @@ enum ViewMode {
     Clipboard,
     Emoji,
     Editor(ClipId),
+    Settings,
 }
 
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
-        let out_path = args.get(pos + 1).expect("usage: --render-preview <png-path> [--dark|--light] [--emoji]").clone();
+        let out_path = args.get(pos + 1).expect("usage: --render-preview <png-path> [--dark|--light] [--emoji|--settings]").clone();
         let is_dark = !args.iter().any(|a| a == "--light");
         let emoji_mode = args.iter().any(|a| a == "--emoji");
-        return render_preview_png(&out_path, is_dark, emoji_mode);
+        let settings_mode = args.iter().any(|a| a == "--settings");
+        return render_preview_png(&out_path, is_dark, emoji_mode, settings_mode);
     }
 
     let background = args.iter().any(|a| a == "--background");
@@ -138,7 +141,6 @@ struct PanelChrome {
 }
 
 struct ClipVApp {
-    app: gtk::Application,
     win: gtk::ApplicationWindow,
     fixed: gtk::Fixed,
     chrome: PanelChrome,
@@ -158,6 +160,8 @@ struct ClipVApp {
     dragging: Cell<bool>,
     drag_origin: Cell<(f64, f64)>,
     just_dragged: Cell<bool>,
+    pending_pointer_snap: Cell<bool>,
+    motion_fallback_timer: RefCell<Option<glib::SourceId>>,
     tex_cache: RefCell<HashMap<String, gdk::Texture>>,
     search_timer: RefCell<Option<glib::SourceId>>,
     toast_timer: RefCell<Option<glib::SourceId>>,
@@ -197,7 +201,6 @@ impl ClipVApp {
             .map(|_| gio::Settings::new("org.gnome.desktop.interface"));
 
         let me = Rc::new(Self {
-            app: app.clone(),
             win: win.clone(),
             fixed,
             chrome,
@@ -217,6 +220,8 @@ impl ClipVApp {
             dragging: Cell::new(false),
             drag_origin: Cell::new((100.0, 100.0)),
             just_dragged: Cell::new(false),
+            pending_pointer_snap: Cell::new(false),
+            motion_fallback_timer: RefCell::new(None),
             tex_cache: RefCell::new(HashMap::new()),
             search_timer: RefCell::new(None),
             toast_timer: RefCell::new(None),
@@ -261,6 +266,25 @@ impl ClipVApp {
             });
         }
         self.win.add_controller(click);
+
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let me = Rc::clone(self);
+            motion.connect_enter(move |_, x, y| {
+                if me.shown.get() && me.pending_pointer_snap.get() {
+                    me.apply_pointer_snap(x, y);
+                }
+            });
+        }
+        {
+            let me = Rc::clone(self);
+            motion.connect_motion(move |_, x, y| {
+                if me.shown.get() && me.pending_pointer_snap.get() {
+                    me.apply_pointer_snap(x, y);
+                }
+            });
+        }
+        self.win.add_controller(motion);
 
         // Smooth drag-to-move on top drag grip & title header
         attach_drag_handlers(self, &self.chrome.drag_bar);
@@ -319,7 +343,7 @@ impl ClipVApp {
                             me2.emoji_idx.set(0);
                             me2.render_emoji_grid();
                         }
-                        ViewMode::Editor(_) => {}
+                        ViewMode::Editor(_) | ViewMode::Settings => {}
                     }
                 });
                 *me.search_timer.borrow_mut() = Some(src);
@@ -336,7 +360,7 @@ impl ClipVApp {
                 let mode = me.mode.get();
 
                 if key == gdk::Key::Escape {
-                    if matches!(mode, ViewMode::Editor(_)) {
+                    if matches!(mode, ViewMode::Editor(_) | ViewMode::Settings) {
                         me.set_mode(ViewMode::Clipboard);
                     } else if !me.chrome.search_entry.text().is_empty() {
                         me.chrome.search_entry.set_text("");
@@ -346,7 +370,7 @@ impl ClipVApp {
                     return glib::Propagation::Stop;
                 }
 
-                if matches!(mode, ViewMode::Editor(_)) {
+                if matches!(mode, ViewMode::Editor(_) | ViewMode::Settings) {
                     return glib::Propagation::Proceed;
                 }
 
@@ -385,7 +409,6 @@ impl ClipVApp {
                         glib::Propagation::Stop
                     }
                     gdk::Key::comma if ctrl => {
-                        me.hide();
                         me.open_settings();
                         glib::Propagation::Stop
                     }
@@ -441,7 +464,7 @@ impl ClipVApp {
 
         let is_clip = next == ViewMode::Clipboard;
         let is_emoji = next == ViewMode::Emoji;
-        let is_editor = matches!(next, ViewMode::Editor(_));
+        let is_subview = matches!(next, ViewMode::Editor(_) | ViewMode::Settings);
 
         if is_clip {
             self.chrome.clip_mode_btn.add_css_class("active");
@@ -453,14 +476,14 @@ impl ClipVApp {
             self.chrome.search_entry.set_placeholder_text(Some("Search emoji & symbols…"));
         }
 
-        self.chrome.search_entry.set_visible(!is_editor);
-        self.chrome.filter_scroll.set_visible(!is_editor);
-        self.chrome.footer.set_visible(!is_editor);
+        self.chrome.search_entry.set_visible(!is_subview);
+        self.chrome.filter_scroll.set_visible(!is_subview);
+        self.chrome.footer.set_visible(!is_subview);
         self.chrome.clear_btn.set_visible(is_clip);
 
         self.chrome
             .search_entry
-            .set_key_capture_widget(if is_editor { None::<&gtk::ApplicationWindow> } else { Some(&self.win) });
+            .set_key_capture_widget(if is_subview { None::<&gtk::ApplicationWindow> } else { Some(&self.win) });
 
         while let Some(ch) = self.chrome.body_stack.first_child() {
             self.chrome.body_stack.remove(&ch);
@@ -487,7 +510,40 @@ impl ClipVApp {
                     self.set_mode(ViewMode::Clipboard);
                 }
             }
+            ViewMode::Settings => {
+                let view = self.build_settings_inline();
+                self.chrome.body_stack.append(&view);
+            }
         }
+    }
+
+    fn build_settings_inline(self: &Rc<Self>) -> gtk::Box {
+        let current = self.settings.borrow().clone();
+        let me1 = Rc::clone(self);
+        let me2 = Rc::clone(self);
+        let me3 = Rc::clone(self);
+        let me4 = Rc::clone(self);
+        let me5 = Rc::clone(self);
+        settings_win::build_settings_view(
+            current,
+            settings_win::SettingsCallbacks {
+                on_back: Rc::new(move || me1.set_mode(ViewMode::Clipboard)),
+                on_save: Rc::new(move |s| me2.save_settings(s)),
+                on_clear_unpinned: Rc::new(move || {
+                    if let Ok(mut c) = Client::connect() {
+                        let _ = c.call(&Request::ClearUnpinned);
+                    }
+                    me3.reload_items();
+                }),
+                on_wipe_all: Rc::new(move || {
+                    if let Ok(mut c) = Client::connect() {
+                        let _ = c.call(&Request::WipeAll);
+                    }
+                    me4.reload_items();
+                }),
+                on_toast: Rc::new(move |msg| me5.show_toast(&msg)),
+            },
+        )
     }
 
     fn build_editor_for(self: &Rc<Self>, id: ClipId) -> Option<gtk::Box> {
@@ -532,6 +588,7 @@ impl ClipVApp {
     }
 
     fn save_settings(&self, s: AppSettings) {
+        let glass_on = s.glass_enabled;
         if let Ok(mut c) = Client::connect() {
             if let Ok(Reply::Settings(saved)) = c.call(&Request::UpdateSettings { settings: s.clone() }) {
                 *self.settings.borrow_mut() = saved;
@@ -540,6 +597,13 @@ impl ClipVApp {
             }
         } else {
             *self.settings.borrow_mut() = s;
+        }
+        if self.shown.get() {
+            if glass_on {
+                self.glass.start();
+            } else {
+                self.glass.stop();
+            }
         }
         self.sync_pause_btn();
         self.refresh_theme();
@@ -591,6 +655,36 @@ impl ClipVApp {
         }
     }
 
+    fn cancel_motion_fallback_timer(&self) {
+        if let Some(id) = self.motion_fallback_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn apply_pointer_snap(&self, sx: f64, sy: f64) {
+        self.pending_pointer_snap.set(false);
+        self.cancel_motion_fallback_timer();
+        let (ww, wh) = self.canvas_size();
+        let ptr_anchor = AnchorPos {
+            x: sx.round() as i32,
+            y: sy.round() as i32,
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: ww,
+            mon_h: wh,
+            source: AnchorSource::Pointer,
+        };
+        let (nx, ny) = compute_popup_pos(ptr_anchor, AnchorMode::Pointer, PANEL_W, PANEL_H, MARGIN);
+        self.move_panel(nx as f64, ny as f64);
+        self.chrome.panel.set_opacity(1.0);
+        if self.settings.borrow().glass_enabled {
+            self.glass.refresh();
+        }
+        if std::env::var_os("CLIPV_DEBUG").is_some() {
+            eprintln!("clipv-ui: motion pointer snap ({sx:.0},{sy:.0}) -> ({nx},{ny})");
+        }
+    }
+
     fn show(self: &Rc<Self>) {
         if let Ok(mut c) = Client::connect() {
             if let Ok(Reply::Settings(s)) = c.call(&Request::GetSettings) {
@@ -603,62 +697,115 @@ impl ClipVApp {
         self.emoji_idx.set(0);
         self.dragging.set(false);
         self.just_dragged.set(false);
+        self.pending_pointer_snap.set(false);
+        self.cancel_motion_fallback_timer();
         self.chrome.search_entry.set_text("");
         self.set_mode(ViewMode::Clipboard);
 
         let (mw, mh) = active_monitor_size(&self.win);
         self.win.set_default_size(mw, mh);
 
-        let anchor = self.shell.get_anchor().unwrap_or(AnchorPos {
-            x: mw / 2,
-            y: mh / 2,
-            mon_x: 0,
-            mon_y: 0,
-            mon_w: mw,
-            mon_h: mh,
-            source: AnchorSource::Center,
-        });
+        let raw_anchor = self.shell.get_anchor();
         let mode = self.settings.borrow().anchor_mode;
-        let (ww, wh) = self.canvas_size();
-        let scaled = scale_anchor_to_window(anchor, anchor.mon_w.min(ww), anchor.mon_h.min(wh));
-        let (px, py) = compute_popup_pos(scaled, mode, PANEL_W, PANEL_H, MARGIN);
-        if std::env::var_os("CLIPV_DEBUG").is_some() {
-            eprintln!(
-                "clipv-ui: show anchor={anchor:?} win=({ww}x{wh}) -> pos=({px},{py})"
-            );
-        }
-        self.panel_pos.set((px as f64, py as f64));
-        self.fixed.move_(&self.chrome.panel, px as f64, py as f64);
-
-        self.shown.set(true);
-        self.was_active.set(false);
-        self.win.maximize();
-        self.win.present();
-        if self.settings.borrow().glass_enabled {
-            self.glass.start();
+        let usable_anchor = if mode == AnchorMode::Center {
+            Some(AnchorPos {
+                x: mw / 2,
+                y: mh / 2,
+                mon_x: 0,
+                mon_y: 0,
+                mon_w: mw,
+                mon_h: mh,
+                source: AnchorSource::Center,
+            })
+        } else if mode == AnchorMode::Pointer {
+            raw_anchor.filter(|a| a.source == AnchorSource::Pointer && is_valid_anchor(*a))
         } else {
-            self.glass.stop();
-        }
-        self.chrome.search_entry.grab_focus();
+            raw_anchor.filter(|a| is_valid_anchor(*a))
+        };
 
-        let me = Rc::clone(self);
-        glib::idle_add_local_once(move || {
-            if !me.shown.get() || me.dragging.get() {
-                return;
+        let (ww, wh) = self.canvas_size();
+        if let Some(anchor) = usable_anchor {
+            let scaled = scale_anchor_to_window(anchor, anchor.mon_w.min(ww), anchor.mon_h.min(wh));
+            let (px, py) = compute_popup_pos(scaled, mode, PANEL_W, PANEL_H, MARGIN);
+            if std::env::var_os("CLIPV_DEBUG").is_some() {
+                eprintln!(
+                    "clipv-ui: show anchor={anchor:?} win=({ww}x{wh}) -> pos=({px},{py})"
+                );
             }
-            let (real_w, real_h) = me.canvas_size();
-            let adj = scale_anchor_to_window(anchor, real_w, real_h);
-            let (nx, ny) = compute_popup_pos(adj, mode, PANEL_W, PANEL_H, MARGIN);
-            let (cur_x, cur_y) = me.panel_pos.get();
-            if (cur_x - nx as f64).abs() > 1.0 || (cur_y - ny as f64).abs() > 1.0 {
-                me.move_panel(nx as f64, ny as f64);
-            } else if me.settings.borrow().glass_enabled {
-                me.glass.refresh();
+            self.panel_pos.set((px as f64, py as f64));
+            self.fixed.move_(&self.chrome.panel, px as f64, py as f64);
+            self.chrome.panel.set_opacity(1.0);
+            self.pending_pointer_snap.set(false);
+
+            self.shown.set(true);
+            self.was_active.set(false);
+            self.win.maximize();
+            self.win.present();
+            if self.settings.borrow().glass_enabled {
+                self.glass.start();
+            } else {
+                self.glass.stop();
             }
-        });
+            self.chrome.search_entry.grab_focus();
+
+            let me = Rc::clone(self);
+            glib::idle_add_local_once(move || {
+                if !me.shown.get() || me.dragging.get() || me.pending_pointer_snap.get() {
+                    return;
+                }
+                let (real_w, real_h) = me.canvas_size();
+                let adj = scale_anchor_to_window(anchor, real_w, real_h);
+                let (nx, ny) = compute_popup_pos(adj, mode, PANEL_W, PANEL_H, MARGIN);
+                let (cur_x, cur_y) = me.panel_pos.get();
+                if (cur_x - nx as f64).abs() > 1.0 || (cur_y - ny as f64).abs() > 1.0 {
+                    me.move_panel(nx as f64, ny as f64);
+                } else if me.settings.borrow().glass_enabled {
+                    me.glass.refresh();
+                }
+            });
+        } else {
+            let cx = ((ww - PANEL_W) / 2).max(MARGIN);
+            let cy = ((wh - PANEL_H) / 2).max(MARGIN);
+            if std::env::var_os("CLIPV_DEBUG").is_some() {
+                eprintln!(
+                    "clipv-ui: show invalid/missing anchor={raw_anchor:?} -> pending pointer snap (fallback {cx},{cy})"
+                );
+            }
+            self.panel_pos.set((cx as f64, cy as f64));
+            self.fixed.move_(&self.chrome.panel, cx as f64, cy as f64);
+            self.chrome.panel.set_opacity(0.0);
+            self.pending_pointer_snap.set(true);
+
+            self.shown.set(true);
+            self.was_active.set(false);
+            self.win.maximize();
+            self.win.present();
+            if self.settings.borrow().glass_enabled {
+                self.glass.start();
+            } else {
+                self.glass.stop();
+            }
+            self.chrome.search_entry.grab_focus();
+
+            let me = Rc::clone(self);
+            let id = glib::timeout_add_local_once(Duration::from_millis(70), move || {
+                *me.motion_fallback_timer.borrow_mut() = None;
+                if me.shown.get() && me.pending_pointer_snap.get() {
+                    me.pending_pointer_snap.set(false);
+                    me.chrome.panel.set_opacity(1.0);
+                    if me.settings.borrow().glass_enabled {
+                        me.glass.refresh();
+                    }
+                }
+            });
+            *self.motion_fallback_timer.borrow_mut() = Some(id);
+        }
     }
 
     fn hide(&self) {
+        self.pending_pointer_snap.set(false);
+        self.cancel_motion_fallback_timer();
+        self.chrome.panel.set_opacity(1.0);
         self.shown.set(false);
         self.was_active.set(false);
         self.glass.stop();
@@ -1008,27 +1155,14 @@ impl ClipVApp {
     }
 
     fn open_settings(self: &Rc<Self>) {
-        let current = self.settings.borrow().clone();
-        let me1 = Rc::clone(self);
-        let me2 = Rc::clone(self);
-        let me3 = Rc::clone(self);
-        settings_win::open_settings_window(
-            &self.app,
-            current,
-            move |s| me1.save_settings(s),
-            move || {
-                if let Ok(mut c) = Client::connect() {
-                    let _ = c.call(&Request::ClearUnpinned);
-                }
-                me2.reload_items();
-            },
-            move || {
-                if let Ok(mut c) = Client::connect() {
-                    let _ = c.call(&Request::WipeAll);
-                }
-                me3.reload_items();
-            },
-        );
+        if !self.shown.get() {
+            self.show();
+        }
+        if self.mode.get() == ViewMode::Settings {
+            self.set_mode(ViewMode::Clipboard);
+        } else {
+            self.set_mode(ViewMode::Settings);
+        }
     }
 
     fn show_toast(&self, msg: &str) {
@@ -1270,7 +1404,6 @@ fn wire_footer_and_header_buttons(me: &Rc<ClipVApp>) {
     if let Some(btn) = find_named(&root, "settings-btn").and_then(|w| w.downcast::<gtk::Button>().ok()) {
         let me_ref = Rc::clone(me);
         btn.connect_clicked(move |_| {
-            me_ref.hide();
             me_ref.open_settings();
         });
     }
@@ -1336,7 +1469,7 @@ fn digit_key_index(k: gdk::Key) -> Option<usize> {
     }
 }
 
-fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool) -> glib::ExitCode {
+fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_mode: bool) -> glib::ExitCode {
     if gtk::init().is_err() {
         eprintln!("Failed to initialize GTK4 for preview render");
         return glib::ExitCode::FAILURE;
@@ -1365,7 +1498,25 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool) -> glib::
     chrome.panel.set_margin_start(32);
     chrome.panel.set_margin_end(32);
 
-    if emoji_mode {
+    if settings_mode {
+        chrome.search_entry.set_visible(false);
+        chrome.filter_scroll.set_visible(false);
+        chrome.footer.set_visible(false);
+        while let Some(ch) = chrome.body_stack.first_child() {
+            chrome.body_stack.remove(&ch);
+        }
+        let view = settings_win::build_settings_view(
+            settings.clone(),
+            settings_win::SettingsCallbacks {
+                on_back: Rc::new(|| {}),
+                on_save: Rc::new(|_| {}),
+                on_clear_unpinned: Rc::new(|| {}),
+                on_wipe_all: Rc::new(|| {}),
+                on_toast: Rc::new(|_| {}),
+            },
+        );
+        chrome.body_stack.append(&view);
+    } else if emoji_mode {
         chrome.clip_mode_btn.remove_css_class("active");
         chrome.emoji_mode_btn.add_css_class("active");
         chrome.search_entry.set_placeholder_text(Some("Search emoji & symbols…"));

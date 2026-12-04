@@ -1,5 +1,26 @@
 use crate::types::{AnchorMode, AnchorPos, AnchorSource};
 
+/// Returns `false` for bogus `(0, 0)` caret coordinates or anchors outside the active work area.
+pub fn is_valid_anchor(anchor: AnchorPos) -> bool {
+    if anchor.source == AnchorSource::Center {
+        return true;
+    }
+    let mon_w = anchor.mon_w.max(1);
+    let mon_h = anchor.mon_h.max(1);
+    let pad = 32;
+    let in_bounds = anchor.x >= anchor.mon_x - pad
+        && anchor.y >= anchor.mon_y - pad
+        && anchor.x <= anchor.mon_x + mon_w + pad
+        && anchor.y <= anchor.mon_y + mon_h + pad;
+    if !in_bounds {
+        return false;
+    }
+    if anchor.source == AnchorSource::Caret && anchor.x <= 2 && anchor.y <= 2 {
+        return false;
+    }
+    true
+}
+
 /// Scales `anchor` into the actual GTK4 window `(win_w, win_h)` when the
 /// shell work-area dimensions differ (e.g., fractional scale difference).
 pub fn scale_anchor_to_window(anchor: AnchorPos, win_w: i32, win_h: i32) -> AnchorPos {
@@ -84,7 +105,7 @@ pub fn compute_popup_pos(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_popup_pos, scale_anchor_to_window};
+    use super::{compute_popup_pos, is_valid_anchor, scale_anchor_to_window};
     use crate::types::{AnchorMode, AnchorPos, AnchorSource};
 
     fn anchor(x: i32, y: i32, mon_x: i32, mon_y: i32, source: AnchorSource) -> AnchorPos {
@@ -150,5 +171,59 @@ mod tests {
         assert_eq!(s.y, 864);
         assert_eq!(s.mon_w, 3072);
         assert_eq!(s.mon_h, 1728);
+    }
+
+    #[test]
+    fn validates_caret_and_pointer_anchors() {
+        // (0, 0) bogus caret with top panel offset mon_y = 32
+        assert!(!is_valid_anchor(AnchorPos {
+            x: 0,
+            y: 0,
+            mon_x: 0,
+            mon_y: 32,
+            mon_w: 3072,
+            mon_h: 1662,
+            source: AnchorSource::Caret,
+        }));
+        // (0, 0) bogus caret with mon_y = 0
+        assert!(!is_valid_anchor(AnchorPos {
+            x: 0,
+            y: 0,
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: 1920,
+            mon_h: 1080,
+            source: AnchorSource::Caret,
+        }));
+        // Valid caret inside work area
+        assert!(is_valid_anchor(AnchorPos {
+            x: 640,
+            y: 820,
+            mon_x: 0,
+            mon_y: 32,
+            mon_w: 3072,
+            mon_h: 1662,
+            source: AnchorSource::Caret,
+        }));
+        // Caret outside monitor bounds
+        assert!(!is_valid_anchor(AnchorPos {
+            x: 5000,
+            y: 5000,
+            mon_x: 0,
+            mon_y: 32,
+            mon_w: 3072,
+            mon_h: 1662,
+            source: AnchorSource::Caret,
+        }));
+        // Valid pointer
+        assert!(is_valid_anchor(AnchorPos {
+            x: 1200,
+            y: 900,
+            mon_x: 0,
+            mon_y: 32,
+            mon_w: 3072,
+            mon_h: 1662,
+            source: AnchorSource::Pointer,
+        }));
     }
 }

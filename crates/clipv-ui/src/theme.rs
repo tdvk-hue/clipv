@@ -546,6 +546,7 @@ window.clipv-popup, window.clipv-popup > * {
   border-radius: 999px;
   font-size: 11.5px; font-weight: 700;
   background-color: #2563EB;
+  background-image: none;
   color: #ffffff;
   border: none;
   box-shadow: none;
@@ -567,6 +568,215 @@ window.clipv-popup, window.clipv-popup > * {
   color: #ffffff;
   font-size: 11.5px;
   font-weight: 600;
+}
+
+/* ==================== MODERN INLINE SETTINGS ==================== */
+.pref-eyebrow {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  margin: 4px 2px 3px;
+}
+.dark-theme .pref-eyebrow { color: rgba(156, 163, 175, 0.75); }
+.light-theme .pref-eyebrow { color: #64748B; }
+
+.dark-theme .pref-group {
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  border-radius: 13px;
+}
+.light-theme .pref-group {
+  background-color: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.085);
+  border-radius: 13px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+.pref-row { padding: 8px 11px; }
+.dark-theme .pref-row-sep { border-top: 1px solid rgba(255, 255, 255, 0.07); }
+.light-theme .pref-row-sep { border-top: 1px solid rgba(15, 23, 42, 0.07); }
+
+.dark-theme .pref-row-title { color: rgba(243, 244, 246, 0.95); font-size: 12.5px; font-weight: 600; }
+.light-theme .pref-row-title { color: #0F172A; font-size: 12.5px; font-weight: 600; }
+.dark-theme .pref-row-sub { color: rgba(156, 163, 175, 0.78); font-size: 11px; }
+.light-theme .pref-row-sub { color: #64748B; font-size: 11px; }
+
+.dark-theme .seg-group {
+  background-color: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 9px;
+  padding: 2px;
+}
+.light-theme .seg-group {
+  background-color: rgba(15, 23, 42, 0.055);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 9px;
+  padding: 2px;
+}
+.dark-theme button.seg-btn {
+  min-height: 22px; padding: 1px 8px;
+  border-radius: 7px;
+  font-size: 11px; font-weight: 600;
+  color: rgba(209, 213, 219, 0.72);
+  background: transparent; background-image: none; border: none; box-shadow: none;
+}
+.dark-theme button.seg-btn:hover { color: #ffffff; background-color: rgba(255, 255, 255, 0.06); }
+.dark-theme button.seg-btn.active { background-color: rgba(255, 255, 255, 0.16); color: #ffffff; }
+
+.light-theme button.seg-btn {
+  min-height: 22px; padding: 1px 8px;
+  border-radius: 7px;
+  font-size: 11px; font-weight: 600;
+  color: #475569;
+  background: transparent; background-image: none; border: none; box-shadow: none;
+}
+.light-theme button.seg-btn:hover { color: #0F172A; background-color: rgba(15, 23, 42, 0.05); }
+.light-theme button.seg-btn.active {
+  background-color: #ffffff;
+  color: #0F172A;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.10);
+}
+
+switch.clipv-switch {
+  min-width: 38px; min-height: 22px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  box-shadow: none;
+  transition: background-color 140ms ease-out;
+}
+.dark-theme switch.clipv-switch { background-color: rgba(255, 255, 255, 0.16); }
+.light-theme switch.clipv-switch { background-color: rgba(15, 23, 42, 0.18); }
+switch.clipv-switch:checked,
+.dark-theme switch.clipv-switch:checked,
+.light-theme switch.clipv-switch:checked { background-color: #3B82F6; }
+switch.clipv-switch > image { opacity: 0; min-width: 0; min-height: 0; }
+switch.clipv-switch > slider {
+  min-width: 16px; min-height: 16px;
+  margin: 2px;
+  border-radius: 999px;
+  background-color: #ffffff;
+  background-image: none;
+  border: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+scale.clipv-scale trough {
+  min-height: 4px;
+  border-radius: 999px;
+  border: none;
+}
+.dark-theme scale.clipv-scale trough { background-color: rgba(255, 255, 255, 0.14); }
+.light-theme scale.clipv-scale trough { background-color: rgba(15, 23, 42, 0.14); }
+scale.clipv-scale highlight {
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: #3B82F6;
+}
+scale.clipv-scale slider {
+  min-width: 14px; min-height: 14px;
+  margin: -5px 0;
+  border-radius: 999px;
+  background-color: #ffffff;
+  background-image: none;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.30);
+}
+
+.value-pill {
+  padding: 1px 7px;
+  border-radius: 6px;
+  font-family: monospace;
+  font-size: 11px;
+  font-weight: 700;
+}
+.dark-theme .value-pill { background-color: rgba(255, 255, 255, 0.08); color: rgba(243, 244, 246, 0.90); }
+.light-theme .value-pill { background-color: rgba(15, 23, 42, 0.06); color: #334155; }
+
+.app-chip {
+  padding: 2px 6px 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.dark-theme .app-chip {
+  background-color: rgba(255, 255, 255, 0.075);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: rgba(229, 231, 235, 0.90);
+}
+.light-theme .app-chip {
+  background-color: rgba(15, 23, 42, 0.055);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  color: #1E293B;
+}
+button.app-chip-del {
+  min-width: 16px; min-height: 16px; padding: 0 3px;
+  border-radius: 999px;
+  background: transparent; background-image: none; border: none; box-shadow: none;
+  font-size: 11px;
+}
+.dark-theme button.app-chip-del { color: rgba(156, 163, 175, 0.85); }
+.dark-theme button.app-chip-del:hover { background-color: rgba(239, 68, 68, 0.30); color: #FECACA; }
+.light-theme button.app-chip-del { color: #64748B; }
+.light-theme button.app-chip-del:hover { background-color: rgba(239, 68, 68, 0.16); color: #B91C1C; }
+
+entry.app-add-entry {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  box-shadow: none;
+  outline: none;
+}
+.dark-theme entry.app-add-entry {
+  background-color: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: rgba(243, 244, 246, 0.94);
+}
+.light-theme entry.app-add-entry {
+  background-color: rgba(15, 23, 42, 0.04);
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  color: #0F172A;
+}
+
+button.secondary-pill, button.danger-pill {
+  min-height: 28px; padding: 2px 12px;
+  border-radius: 9px;
+  font-size: 11.5px; font-weight: 600;
+  background-image: none;
+  box-shadow: none;
+}
+.dark-theme button.secondary-pill {
+  background-color: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: rgba(229, 231, 235, 0.90);
+}
+.dark-theme button.secondary-pill:hover { background-color: rgba(255, 255, 255, 0.13); color: #ffffff; }
+.light-theme button.secondary-pill {
+  background-color: rgba(15, 23, 42, 0.055);
+  border: 1px solid rgba(15, 23, 42, 0.10);
+  color: #1E293B;
+}
+.light-theme button.secondary-pill:hover { background-color: rgba(15, 23, 42, 0.11); }
+
+.dark-theme button.danger-pill {
+  background-color: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(248, 113, 113, 0.30);
+  color: #FCA5A5;
+}
+.dark-theme button.danger-pill:hover, .dark-theme button.danger-pill.armed {
+  background-color: rgba(220, 38, 38, 0.78);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #ffffff;
+}
+.light-theme button.danger-pill {
+  background-color: rgba(239, 68, 68, 0.10);
+  border: 1px solid rgba(220, 38, 38, 0.25);
+  color: #B91C1C;
+}
+.light-theme button.danger-pill:hover, .light-theme button.danger-pill.armed {
+  background-color: #DC2626;
+  border-color: #DC2626;
+  color: #ffffff;
 }
 
 scrollbar { background: transparent; }

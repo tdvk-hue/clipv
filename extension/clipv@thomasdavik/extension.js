@@ -1,0 +1,470 @@
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
+import St from 'gi://St';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import {Glass} from './glass.js';
+
+const BUS_NAME = 'local.ClipV.Shell';
+const OBJECT_PATH = '/local/ClipV/Shell';
+const UI_APP_ID = 'local.clipv.ui';
+const UI_APP_PATH = '/local/clipv/ui';
+const SCHEMA = 'org.gnome.shell.extensions.clipv';
+const PREWARM_DELAY_S = 2;
+const CARET_STALE_US = 8_000_000;
+
+const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp'];
+const TERMINAL_MARKERS = [
+    'ptyxis', 'gnome-terminal', 'kgx', 'console', 'alacritty',
+    'kitty', 'wezterm', 'foot', 'konsole', 'terminator', 'tilix', 'ghostty',
+];
+
+const IFACE = `
+<node>
+  <interface name="local.ClipV.Shell">
+    <method name="GetAnchor">
+      <arg type="i" direction="out" name="x"/>
+      <arg type="i" direction="out" name="y"/>
+      <arg type="i" direction="out" name="mon_x"/>
+      <arg type="i" direction="out" name="mon_y"/>
+      <arg type="i" direction="out" name="mon_w"/>
+      <arg type="i" direction="out" name="mon_h"/>
+      <arg type="i" direction="out" name="scale"/>
+      <arg type="s" direction="out" name="source"/>
+    </method>
+    <method name="SetGlass">
+      <arg type="a(dddddd)" direction="in" name="panes"/>
+    </method>
+    <method name="PasteItem">
+      <arg type="s" direction="in" name="mime"/>
+      <arg type="s" direction="in" name="content_or_path"/>
+      <arg type="b" direction="in" name="is_file_path"/>
+      <arg type="b" direction="in" name="auto_paste"/>
+    </method>
+  </interface>
+</node>`;
+
+export default class ClipVBridge extends Extension {
+    enable() {
+        this._settings = this.getSettings(SCHEMA);
+        this._glass = new Glass(this._settings);
+        this._uiOwner = null;
+        this._lastFocusWin = null;
+        this._lastCaret = null;
+        this._lastCaretUs = 0;
+        this._suppressUntilUs = 0;
+        this._pasteTimerId = 0;
+        this._prewarmId = 0;
+        this._seq = 0;
+
+        this._runtimeDir = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'clipv']);
+        this._incomingDir = GLib.build_filenamev([this._runtimeDir, 'incoming']);
+        this._sockPath = GLib.build_filenamev([this._runtimeDir, 'daemon.sock']);
+        GLib.mkdir_with_parents(this._incomingDir, 0o700);
+
+        this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
+        this._dbus.export(Gio.DBus.session, OBJECT_PATH);
+        this._nameId = Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            BUS_NAME,
+            Gio.BusNameOwnerFlags.NONE,
+            null, null, null,
+        );
+
+        this._watchId = Gio.bus_watch_name(
+            Gio.BusType.SESSION,
+            UI_APP_ID,
+            Gio.BusNameWatcherFlags.NONE,
+            (_c, _name, owner) => {
+                this._uiOwner = owner;
+            },
+            () => {
+                this._uiOwner = null;
+                this._glass?.setRects([]);
+            },
+        );
+
+        // Track UI popup window to hide from taskbar/Alt+Tab and attach glass.
+        global.display.connectObject('window-created', (_d, win) => this._trackWindow(win), this);
+        global.get_window_actors().forEach(a => this._trackWindow(a.meta_window));
+
+        // Track text caret position via Wayland text-input / IBus.
+        Main.inputMethod.connectObject('cursor-location-changed', (_im, rect) => {
+            if (rect && (rect.x !== 0 || rect.y !== 0)) {
+                this._lastCaret = {x: Math.round(rect.x), y: Math.round(rect.y + rect.height)};
+                this._lastCaretUs = GLib.get_monotonic_time();
+            }
+        }, this);
+
+        // Event-driven Wayland clipboard capture.
+        const selection = global.display.get_selection();
+        selection.connectObject('owner-changed', (_sel, type, _source) => {
+            if (type === Meta.SelectionType.SELECTION_CLIPBOARD)
+                this._onClipboardChanged();
+        }, this);
+
+        // Global Super+V shortcut.
+        Main.wm.addKeybinding(
+            'toggle-shortcut',
+            this._settings,
+            Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+            Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+            () => this._toggleUi(),
+        );
+
+        if (!this._prewarmed) {
+            this._prewarmId = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, PREWARM_DELAY_S, () => {
+                this._prewarmed = true;
+                this._prewarmId = 0;
+                if (this._settings?.get_boolean('keep-resident'))
+                    this._startUi(['--background']);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    disable() {
+        Main.wm.removeKeybinding('toggle-shortcut');
+        if (this._prewarmId) {
+            GLib.source_remove(this._prewarmId);
+            this._prewarmId = 0;
+        }
+        if (this._pasteTimerId) {
+            GLib.source_remove(this._pasteTimerId);
+            this._pasteTimerId = 0;
+        }
+        Main.inputMethod.disconnectObject(this);
+        global.display.get_selection().disconnectObject(this);
+        global.display.disconnectObject(this);
+        global.get_window_actors().forEach(a => a.meta_window.disconnectObject(this));
+        this._glass?.destroy();
+        this._glass = null;
+        this._settings = null;
+        if (this._nameId) {
+            Gio.bus_unown_name(this._nameId);
+            this._nameId = 0;
+        }
+        if (this._watchId) {
+            Gio.bus_unwatch_name(this._watchId);
+            this._watchId = 0;
+        }
+        this._dbus?.unexport();
+        this._dbus = null;
+    }
+
+    _uiProgram() {
+        const candidates = [
+            GLib.find_program_in_path('clipv-ui'),
+            GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'clipv-ui']),
+        ];
+        return candidates.find(p => p && GLib.file_test(p, GLib.FileTest.IS_EXECUTABLE)) ?? null;
+    }
+
+    _startUi(args = []) {
+        const program = this._uiProgram();
+        if (!program) {
+            console.warn('ClipV: clipv-ui binary not found');
+            return;
+        }
+        try {
+            Gio.Subprocess.new([program, ...args], Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            console.warn(`ClipV: failed to launch clipv-ui: ${e.message}`);
+        }
+    }
+
+    _toggleUi() {
+        const focusWin = global.display.focus_window;
+        const focusId = focusWin?.get_gtk_application_id?.() ?? focusWin?.get_wm_class() ?? '';
+        if (focusWin && focusId !== UI_APP_ID)
+            this._lastFocusWin = focusWin;
+
+        Gio.DBus.session.call(
+            UI_APP_ID,
+            UI_APP_PATH,
+            'org.freedesktop.Application',
+            'Activate',
+            new GLib.Variant('(a{sv})', [{}]),
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            1000,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    if (e.matches(Gio.DBusError, Gio.DBusError.SERVICE_UNKNOWN) ||
+                        e.matches(Gio.DBusError, Gio.DBusError.NAME_HAS_NO_OWNER))
+                        this._startUi([]);
+                }
+            },
+        );
+    }
+
+    _trackWindow(win) {
+        const check = () => {
+            const id = win.get_gtk_application_id?.() ?? win.get_wm_class();
+            if (!id)
+                return;
+            win.disconnectObject(this);
+            if (id !== UI_APP_ID)
+                return;
+            if (!win.is_skip_taskbar())
+                win.hide_from_window_list();
+            this._glass?.setWindow(win);
+            Main.activateWindow(win, global.display.get_current_time_roundtrip());
+        };
+        win.connectObject('notify::wm-class', check, 'notify::gtk-application-id', check, this);
+        check();
+    }
+
+    _getNameOwner(name) {
+        return new Promise(resolve => {
+            Gio.DBus.session.call(
+                'org.freedesktop.DBus',
+                '/org/freedesktop/DBus',
+                'org.freedesktop.DBus',
+                'GetNameOwner',
+                new GLib.Variant('(s)', [name]),
+                new GLib.VariantType('(s)'),
+                Gio.DBusCallFlags.NONE,
+                500,
+                null,
+                (conn, res) => {
+                    try {
+                        const [owner] = conn.call_finish(res).deepUnpack();
+                        resolve(owner || null);
+                    } catch {
+                        resolve(null);
+                    }
+                },
+            );
+        });
+    }
+
+    async _ensureAllowed(invocation) {
+        const sender = invocation.get_sender();
+        if (this._uiOwner && sender === this._uiOwner)
+            return true;
+        const owner = await this._getNameOwner(UI_APP_ID);
+        if (owner)
+            this._uiOwner = owner;
+        if (this._uiOwner && sender === this._uiOwner)
+            return true;
+        invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Only ClipV UI may call this');
+        return false;
+    }
+
+    async GetAnchorAsync(_params, invocation) {
+        if (!await this._ensureAllowed(invocation))
+            return;
+
+        const nowUs = GLib.get_monotonic_time();
+        let x, y, source;
+        if (this._lastCaret && (nowUs - this._lastCaretUs) < CARET_STALE_US) {
+            x = this._lastCaret.x;
+            y = this._lastCaret.y;
+            source = 'caret';
+        } else {
+            const [px, py] = global.get_pointer();
+            x = Math.round(px);
+            y = Math.round(py);
+            source = 'pointer';
+        }
+
+        let monIdx = global.display.get_current_monitor();
+        const nMon = Main.layoutManager.monitors.length;
+        for (let i = 0; i < nMon; i++) {
+            const g = Main.layoutManager.monitors[i];
+            if (x >= g.x && x < g.x + g.width && y >= g.y && y < g.y + g.height) {
+                monIdx = i;
+                break;
+            }
+        }
+        const work = Main.layoutManager.getWorkAreaForMonitor(monIdx);
+        const scale = Math.round(global.display.get_monitor_scale(monIdx));
+
+        invocation.return_value(new GLib.Variant('(iiiiiiis)', [
+            x, y, work.x, work.y, work.width, work.height, scale, source,
+        ]));
+    }
+
+    async SetGlassAsync([panes], invocation) {
+        if (!await this._ensureAllowed(invocation))
+            return;
+        this._glass?.setRects(panes);
+        invocation.return_value(null);
+    }
+
+    async PasteItemAsync([mime, contentOrPath, isFilePath, autoPaste], invocation) {
+        if (!await this._ensureAllowed(invocation))
+            return;
+
+        this._suppressUntilUs = GLib.get_monotonic_time() + 700_000;
+        const clipboard = St.Clipboard.get_default();
+        try {
+            if (isFilePath) {
+                const file = Gio.File.new_for_path(contentOrPath);
+                const [ok, contents] = file.load_contents(null);
+                if (ok && contents)
+                    clipboard.set_content(St.ClipboardType.CLIPBOARD, mime, GLib.Bytes.new(contents));
+            } else {
+                clipboard.set_text(St.ClipboardType.CLIPBOARD, contentOrPath);
+            }
+        } catch (e) {
+            console.warn(`ClipV: clipboard set failed: ${e.message}`);
+        }
+
+        const targetWin = this._lastFocusWin;
+        if (targetWin && targetWin.get_compositor_private?.()) {
+            try {
+                Main.activateWindow(targetWin, global.display.get_current_time_roundtrip());
+            } catch { /* window closed */ }
+        }
+
+        invocation.return_value(null);
+
+        if (autoPaste) {
+            if (this._pasteTimerId) {
+                GLib.source_remove(this._pasteTimerId);
+                this._pasteTimerId = 0;
+            }
+            this._pasteTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 65, () => {
+                this._pasteTimerId = 0;
+                this._injectPaste(targetWin);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    _injectPaste(targetWin) {
+        try {
+            const tracker = Shell.WindowTracker.get_default();
+            const appId = (
+                (targetWin ? tracker.get_window_app(targetWin)?.get_id() : null) ??
+                targetWin?.get_wm_class?.() ?? ''
+            ).toLowerCase();
+            const isTerminal = TERMINAL_MARKERS.some(m => appId.includes(m));
+
+            const vk = Clutter.get_default_backend()
+                .get_default_seat()
+                .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+            const t = Clutter.get_current_event_time() * 1000;
+
+            vk.notify_keyval(t, Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
+            if (isTerminal) {
+                vk.notify_keyval(t, Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
+                vk.notify_keyval(t, Clutter.KEY_V, Clutter.KeyState.PRESSED);
+                vk.notify_keyval(t, Clutter.KEY_V, Clutter.KeyState.RELEASED);
+                vk.notify_keyval(t, Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
+            } else {
+                vk.notify_keyval(t, Clutter.KEY_v, Clutter.KeyState.PRESSED);
+                vk.notify_keyval(t, Clutter.KEY_v, Clutter.KeyState.RELEASED);
+            }
+            vk.notify_keyval(t, Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
+        } catch (e) {
+            console.warn(`ClipV: virtual paste failed: ${e.message}`);
+        }
+    }
+
+    _onClipboardChanged() {
+        if (GLib.get_monotonic_time() < this._suppressUntilUs)
+            return;
+
+        const clipboard = St.Clipboard.get_default();
+        const mimes = clipboard.get_mimetypes(St.ClipboardType.CLIPBOARD) ?? [];
+        if (mimes.length === 0)
+            return;
+
+        const sensitive = mimes.some(m => {
+            const lm = m.toLowerCase();
+            return lm.includes('password') || lm.includes('secret');
+        });
+        const sourceApp = Shell.WindowTracker.get_default().focus_app?.get_id() ?? '';
+        if (sensitive) {
+            this._pushToDaemon({op: 'push_clip', mime: mimes[0], source_app: sourceApp, sensitive: true});
+            return;
+        }
+
+        const imgMime = IMAGE_MIMES.find(m => mimes.includes(m));
+        if (imgMime) {
+            clipboard.get_content(St.ClipboardType.CLIPBOARD, imgMime, (_cb, bytes) => {
+                if (!bytes)
+                    return;
+                const data = bytes.get_data();
+                if (!data || data.length === 0)
+                    return;
+                const tmpPath = GLib.build_filenamev([
+                    this._incomingDir,
+                    `${Date.now()}-${++this._seq}.bin`,
+                ]);
+                try {
+                    GLib.file_set_contents(tmpPath, data);
+                    this._pushToDaemon({
+                        op: 'push_clip',
+                        mime: imgMime,
+                        image_path: tmpPath,
+                        source_app: sourceApp,
+                        sensitive: false,
+                    });
+                } catch (e) {
+                    console.warn(`ClipV: write incoming image failed: ${e.message}`);
+                }
+            });
+            return;
+        }
+
+        const uriMime = ['text/uri-list', 'x-special/gnome-copied-files'].find(m => mimes.includes(m));
+        if (uriMime) {
+            clipboard.get_content(St.ClipboardType.CLIPBOARD, uriMime, (_cb, bytes) => {
+                if (!bytes)
+                    return;
+                const text = new TextDecoder().decode(bytes.get_data());
+                this._pushToDaemon({
+                    op: 'push_clip',
+                    mime: uriMime,
+                    text,
+                    source_app: sourceApp,
+                    sensitive: false,
+                });
+            });
+            return;
+        }
+
+        if (mimes.some(m => m.startsWith('text/plain') || m === 'UTF8_STRING' || m === 'STRING')) {
+            clipboard.get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
+                if (!text)
+                    return;
+                this._pushToDaemon({
+                    op: 'push_clip',
+                    mime: 'text/plain',
+                    text,
+                    source_app: sourceApp,
+                    sensitive: false,
+                });
+            });
+        }
+    }
+
+    _pushToDaemon(payload) {
+        try {
+            const client = new Gio.SocketClient();
+            const addr = Gio.UnixSocketAddress.new(this._sockPath);
+            client.connect_async(addr, null, (c, res) => {
+                try {
+                    const conn = c.connect_finish(res);
+                    const out = conn.get_output_stream();
+                    const bytes = new TextEncoder().encode(`${JSON.stringify(payload)}\n`);
+                    out.write_all(bytes, null);
+                    out.flush(null);
+                    conn.close(null);
+                } catch { /* daemon not running yet */ }
+            });
+        } catch { /* ignore */ }
+    }
+}

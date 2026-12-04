@@ -1,0 +1,6 @@
+/target/
+**/*.rs.bk
+**/gschemas.compiled
+*.png
+!docs/**/*.png
+_work/

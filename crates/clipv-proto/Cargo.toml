@@ -1,0 +1,12 @@
+[package]
+name = "clipv-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared types, content classifier, privacy guard, anchor geometry, and IPC protocol for ClipV"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }

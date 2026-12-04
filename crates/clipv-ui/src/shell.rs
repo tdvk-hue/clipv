@@ -1,0 +1,230 @@
+use clipv_proto::{AnchorPos, AnchorSource};
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use std::cell::RefCell;
+use std::process::Command;
+use std::rc::Rc;
+
+const BUS: &str = "local.ClipV.Shell";
+const PATH: &str = "/local/ClipV/Shell";
+
+#[derive(Clone)]
+pub struct ShellBridge {
+    bus: Option<gio::DBusConnection>,
+}
+
+impl ShellBridge {
+    pub fn new(app: &gtk::Application) -> Self {
+        Self {
+            bus: app.dbus_connection(),
+        }
+    }
+
+    pub fn get_anchor(&self) -> Option<AnchorPos> {
+        let bus = self.bus.as_ref()?;
+        let reply = bus
+            .call_sync(
+                Some(BUS),
+                PATH,
+                BUS,
+                "GetAnchor",
+                None,
+                Some(glib::VariantTy::new("(iiiiiiis)").unwrap()),
+                gio::DBusCallFlags::NO_AUTO_START,
+                300,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let (x, y, mon_x, mon_y, mon_w, mon_h, _scale, src): (i32, i32, i32, i32, i32, i32, i32, String) =
+            reply.get()?;
+        let source = match src.as_str() {
+            "caret" => AnchorSource::Caret,
+            "pointer" => AnchorSource::Pointer,
+            _ => AnchorSource::Center,
+        };
+        Some(AnchorPos {
+            x,
+            y,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+            source,
+        })
+    }
+
+    pub fn set_glass(&self, panes: &[(f64, f64, f64, f64, f64, f64)], done: impl FnOnce(bool) + 'static) {
+        let Some(bus) = &self.bus else {
+            done(false);
+            return;
+        };
+        bus.call(
+            Some(BUS),
+            PATH,
+            BUS,
+            "SetGlass",
+            Some(&(panes.to_vec(),).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            600,
+            gio::Cancellable::NONE,
+            move |r| done(r.is_ok()),
+        );
+    }
+
+    pub fn paste_item(
+        &self,
+        mime: &str,
+        content_or_path: &str,
+        is_file_path: bool,
+        auto_paste: bool,
+    ) {
+        if let Some(bus) = &self.bus {
+            let args = (
+                mime.to_string(),
+                content_or_path.to_string(),
+                is_file_path,
+                auto_paste,
+            )
+                .to_variant();
+            if bus
+                .call_sync(
+                    Some(BUS),
+                    PATH,
+                    BUS,
+                    "PasteItem",
+                    Some(&args),
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    600,
+                    gio::Cancellable::NONE,
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
+        // Fallback when GNOME extension is not yet reloaded in the current session.
+        fallback_wl_copy(mime, content_or_path, is_file_path);
+    }
+}
+
+fn fallback_wl_copy(mime: &str, content_or_path: &str, is_file_path: bool) {
+    if is_file_path {
+        if let Ok(bytes) = std::fs::read(content_or_path) {
+            if let Ok(mut child) = Command::new("wl-copy")
+                .args(["--type", mime])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(&bytes);
+                }
+            }
+        }
+    } else if let Ok(mut child) = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(content_or_path.as_bytes());
+        }
+    }
+}
+
+pub struct GlassTracker {
+    shell: ShellBridge,
+    window: gtk::Window,
+    pane: gtk::Widget,
+    radius: f64,
+    sent: Rc<RefCell<Vec<(f64, f64, f64, f64, f64, f64)>>>,
+    painted: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
+}
+
+impl GlassTracker {
+    pub fn new(shell: ShellBridge, window: &impl IsA<gtk::Window>, pane: &impl IsA<gtk::Widget>, radius: f64) -> Rc<Self> {
+        Rc::new(Self {
+            shell,
+            window: window.clone().upcast(),
+            pane: pane.clone().upcast(),
+            radius,
+            sent: Rc::default(),
+            painted: RefCell::default(),
+        })
+    }
+
+    fn current_rects(&self) -> Vec<(f64, f64, f64, f64, f64, f64)> {
+        if !self.pane.is_visible() || self.pane.opacity() < 0.01 {
+            return Vec::new();
+        }
+        let Some(b) = self.pane.compute_bounds(&self.window) else {
+            return Vec::new();
+        };
+        let (ox, oy) = self.window.surface_transform();
+        vec![(
+            b.x() as f64 + ox,
+            b.y() as f64 + oy,
+            b.width() as f64,
+            b.height() as f64,
+            self.radius,
+            self.pane.opacity(),
+        )]
+    }
+
+    fn send(self: &Rc<Self>, rects: Vec<(f64, f64, f64, f64, f64, f64)>) {
+        let same = {
+            let prev = self.sent.borrow();
+            prev.len() == rects.len()
+                && prev.iter().zip(&rects).all(|(a, b)| {
+                    (a.0 - b.0).abs() < 0.5
+                        && (a.1 - b.1).abs() < 0.5
+                        && (a.2 - b.2).abs() < 0.5
+                        && (a.3 - b.3).abs() < 0.5
+                })
+        };
+        if same {
+            return;
+        }
+        *self.sent.borrow_mut() = rects.clone();
+        let pane = self.pane.clone();
+        self.shell.set_glass(&rects, move |ok| {
+            if ok {
+                pane.add_css_class("glass");
+            } else {
+                pane.remove_css_class("glass");
+            }
+        });
+    }
+
+    pub fn start(self: &Rc<Self>) {
+        self.sent.borrow_mut().clear();
+        let r = self.current_rects();
+        if !r.is_empty() {
+            self.send(r);
+        }
+        if self.painted.borrow().is_some() {
+            return;
+        }
+        if let Some(clock) = self.window.frame_clock() {
+            let weak = Rc::downgrade(self);
+            let id = clock.connect_after_paint(move |_| {
+                if let Some(me) = weak.upgrade() {
+                    let r = me.current_rects();
+                    me.send(r);
+                }
+            });
+            *self.painted.borrow_mut() = Some((clock, id));
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Some((clock, id)) = self.painted.borrow_mut().take() {
+            clock.disconnect(id);
+        }
+        self.sent.borrow_mut().clear();
+        self.shell.set_glass(&[], |_| {});
+    }
+}

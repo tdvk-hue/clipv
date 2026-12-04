@@ -1,0 +1,10 @@
+[package]
+name = "clipv-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "S-tier Rust GTK4 frosted-glass Win+V clipboard manager popup"
+
+[dependencies]
+clipv-proto = { path = "../clipv-proto" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_20"] }

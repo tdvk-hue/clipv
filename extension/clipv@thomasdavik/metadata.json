@@ -1,0 +1,11 @@
+{
+  "uuid": "clipv@thomasdavik",
+  "name": "ClipV",
+  "description": "Minimal GNOME Shell bridge for ClipV: Rust-first Win+V frosted-glass clipboard manager.",
+  "shell-version": [
+    "50",
+    "51"
+  ],
+  "settings-schema": "org.gnome.shell.extensions.clipv",
+  "version-name": "0.1.0"
+}

@@ -1,0 +1,20 @@
+# ClipV: Rust-first Win+V clipboard manager for GNOME Wayland
+[workspace]
+resolver = "3"
+members = [
+    "crates/clipv-proto",
+    "crates/clipv-daemon",
+    "crates/clipv-ui",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"

@@ -1,0 +1,634 @@
+use crate::keyring::{self, KeyState};
+use crate::store::{self, Key, Loaded, VAULT_VERSION, VaultSnapshot};
+use clipv_proto::classify::{classify_text, image_dimensions, sanitize_display};
+use clipv_proto::ipc::{Reply, Request, runtime_dir};
+use clipv_proto::privacy::should_ignore_clip;
+use clipv_proto::{
+    AppSettings, ClipItem, ClipKind, FilterKind, StatusInfo, sha256_hex,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+use unicode_normalization::UnicodeNormalization;
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("CLIPV_DATA_DIR") {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".local/share/clipv")
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("CLIPV_CONFIG_DIR") {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".config/clipv")
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn normalize_fold(s: &str) -> String {
+    s.nfkc().flat_map(|c| c.to_lowercase()).collect()
+}
+
+pub struct State {
+    data_dir: PathBuf,
+    config_dir: PathBuf,
+    runtime_dir: PathBuf,
+    key: Option<Key>,
+    keyring_status: String,
+    next_id: u64,
+    items: Vec<ClipItem>,
+    settings: AppSettings,
+}
+
+impl State {
+    pub fn load() -> Self {
+        let data_dir = data_dir();
+        let config_dir = config_dir();
+        let runtime_dir = runtime_dir();
+
+        let _ = fs::create_dir_all(&data_dir);
+        let _ = fs::create_dir_all(data_dir.join("blobs"));
+        let _ = fs::create_dir_all(&config_dir);
+        let _ = fs::create_dir_all(runtime_dir.join("outgoing"));
+        let _ = fs::create_dir_all(runtime_dir.join("incoming"));
+
+        let settings = load_settings(&config_dir);
+        let (key, keyring_status) = match keyring::get_or_create() {
+            KeyState::Ready(k) => (Some(k), "ready (unlocked)".to_string()),
+            KeyState::Locked => (None, "locked (RAM-only until unlocked)".to_string()),
+            KeyState::Unavailable(msg) => (None, format!("unavailable: {msg}")),
+        };
+
+        let mut next_id = 1;
+        let mut items = Vec::new();
+        if let Some(k) = &key {
+            match store::load_vault(&data_dir.join("vault.enc"), k) {
+                Loaded::Ok(snap) => {
+                    next_id = snap.next_id.max(1);
+                    items = snap.items;
+                }
+                Loaded::Missing | Loaded::Unreadable => {}
+            }
+        }
+
+        let st = Self {
+            data_dir,
+            config_dir,
+            runtime_dir,
+            key,
+            keyring_status,
+            next_id,
+            items,
+            settings,
+        };
+        st.gc_blobs();
+        st
+    }
+
+    #[cfg(test)]
+    pub fn new_for_test(
+        data_dir: PathBuf,
+        config_dir: PathBuf,
+        runtime_dir: PathBuf,
+        key: Key,
+    ) -> Self {
+        let _ = fs::create_dir_all(data_dir.join("blobs"));
+        let _ = fs::create_dir_all(&config_dir);
+        let _ = fs::create_dir_all(runtime_dir.join("outgoing"));
+        Self {
+            data_dir,
+            config_dir,
+            runtime_dir,
+            key: Some(key),
+            keyring_status: "ready (test)".into(),
+            next_id: 1,
+            items: Vec::new(),
+            settings: AppSettings::default(),
+        }
+    }
+
+    fn persist(&self) {
+        let Some(k) = &self.key else { return };
+        let snap = VaultSnapshot {
+            version: VAULT_VERSION,
+            next_id: self.next_id,
+            items: self.items.clone(),
+        };
+        let _ = store::save_vault(&self.data_dir.join("vault.enc"), k, &snap);
+    }
+
+    fn try_refresh_key(&mut self) {
+        if self.key.is_some() {
+            return;
+        }
+        if let KeyState::Ready(k) = keyring::get_or_create() {
+            self.keyring_status = "ready (unlocked)".into();
+            if self.items.is_empty() {
+                if let Loaded::Ok(snap) = store::load_vault(&self.data_dir.join("vault.enc"), &k) {
+                    self.next_id = snap.next_id.max(1);
+                    self.items = snap.items;
+                }
+            }
+            self.key = Some(k);
+        }
+    }
+
+    fn gc_blobs(&self) {
+        let live: HashSet<&str> = self
+            .items
+            .iter()
+            .filter_map(|it| match &it.kind {
+                ClipKind::Image { blob_id, .. } => Some(blob_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Ok(entries) = fs::read_dir(self.data_dir.join("blobs")) {
+            for ent in entries.flatten() {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if let Some(stem) = name.strip_suffix(".enc") {
+                    if !live.contains(stem) {
+                        let _ = fs::remove_file(ent.path());
+                    }
+                }
+            }
+        }
+    }
+
+    fn enforce_limit(&mut self) {
+        let max_unpinned = self.settings.max_items.max(10);
+        let mut unpinned_indices: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| !it.pinned)
+            .map(|(i, _)| i)
+            .collect();
+
+        if unpinned_indices.len() <= max_unpinned {
+            return;
+        }
+        // Sort unpinned indices oldest used_at first so newest stay.
+        unpinned_indices.sort_by_key(|&i| (self.items[i].used_at, self.items[i].id));
+        let drop_count = unpinned_indices.len() - max_unpinned;
+        let to_drop: HashSet<usize> = unpinned_indices.into_iter().take(drop_count).collect();
+        let mut idx = 0;
+        self.items.retain(|_| {
+            let keep = !to_drop.contains(&idx);
+            idx += 1;
+            keep
+        });
+        self.gc_blobs();
+    }
+
+    fn push_clip(
+        &mut self,
+        mime: String,
+        text: Option<String>,
+        html: Option<String>,
+        image_path: Option<String>,
+        source_app: String,
+        sensitive: bool,
+    ) -> Reply {
+        self.try_refresh_key();
+
+        if let Some(img_path) = image_path {
+            let bytes = match fs::read(&img_path) {
+                Ok(b) => b,
+                Err(e) => return Reply::Error { message: format!("read image: {e}") },
+            };
+            // Remove incoming temp file once read
+            let _ = fs::remove_file(&img_path);
+
+            if should_ignore_clip(&self.settings, &mime, None, &source_app, sensitive, Some(bytes.len())) {
+                return Reply::Pushed { id: None, ignored: true };
+            }
+
+            let hash = sha256_hex(&bytes);
+            let now = now_secs();
+            if let Some(existing) = self.items.iter_mut().find(|it| it.hash == hash) {
+                existing.used_at = now;
+                if !source_app.is_empty() {
+                    existing.source_app = source_app;
+                }
+                let id = existing.id;
+                self.persist();
+                return Reply::Pushed { id: Some(id), ignored: false };
+            }
+
+            let (width, height) = image_dimensions(&mime, &bytes);
+            if let Some(k) = &self.key {
+                let blob_path = self.data_dir.join("blobs").join(format!("{hash}.enc"));
+                if let Err(e) = store::save_blob(&blob_path, k, &bytes) {
+                    return Reply::Error { message: format!("save blob: {e}") };
+                }
+            } else {
+                // RAM-only fallback when keyring is locked
+                let fallback_path = self.runtime_dir.join("outgoing").join(format!("{hash}.img"));
+                let _ = store::write_private(&fallback_path, &bytes);
+            }
+
+            let id = self.next_id;
+            self.next_id += 1;
+            let item = ClipItem {
+                id,
+                hash: hash.clone(),
+                kind: ClipKind::Image {
+                    mime: mime.clone(),
+                    width,
+                    height,
+                    bytes: bytes.len(),
+                    blob_id: hash,
+                },
+                text: format!("Image {width}×{height}"),
+                preview: if width > 0 && height > 0 {
+                    format!("Image · {width}×{height}")
+                } else {
+                    "Copied image".into()
+                },
+                html: None,
+                mime,
+                source_app: sanitize_display(&source_app),
+                created_at: now,
+                used_at: now,
+                pinned: false,
+                tag: None,
+            };
+            self.items.insert(0, item);
+            self.enforce_limit();
+            self.persist();
+            return Reply::Pushed { id: Some(id), ignored: false };
+        }
+
+        let Some(raw_text) = text else {
+            return Reply::Pushed { id: None, ignored: true };
+        };
+
+        if should_ignore_clip(&self.settings, &mime, Some(&raw_text), &source_app, sensitive, None) {
+            return Reply::Pushed { id: None, ignored: true };
+        }
+
+        let hash = sha256_hex(raw_text.as_bytes());
+        let now = now_secs();
+        if let Some(existing) = self.items.iter_mut().find(|it| it.hash == hash) {
+            existing.used_at = now;
+            if !source_app.is_empty() {
+                existing.source_app = sanitize_display(&source_app);
+            }
+            let id = existing.id;
+            self.persist();
+            return Reply::Pushed { id: Some(id), ignored: false };
+        }
+
+        let (kind, preview) = classify_text(&mime, &raw_text);
+        let id = self.next_id;
+        self.next_id += 1;
+        let item = ClipItem {
+            id,
+            hash,
+            kind,
+            text: raw_text,
+            preview,
+            html,
+            mime,
+            source_app: sanitize_display(&source_app),
+            created_at: now,
+            used_at: now,
+            pinned: false,
+            tag: None,
+        };
+        self.items.insert(0, item);
+        self.enforce_limit();
+        self.persist();
+        Reply::Pushed { id: Some(id), ignored: false }
+    }
+
+    fn materialize_image(&self, item: &ClipItem) -> Option<String> {
+        let ClipKind::Image { blob_id, mime, .. } = &item.kind else {
+            return None;
+        };
+        let ext = match mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/bmp" => "bmp",
+            _ => "png",
+        };
+        let out_path = self.runtime_dir.join("outgoing").join(format!("{blob_id}.{ext}"));
+        if out_path.exists() {
+            return Some(out_path.to_string_lossy().into_owned());
+        }
+        if let Some(k) = &self.key {
+            let enc_path = self.data_dir.join("blobs").join(format!("{blob_id}.enc"));
+            if let Some(bytes) = store::load_blob(&enc_path, k) {
+                if store::write_private(&out_path, &bytes).is_ok() {
+                    return Some(out_path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let fallback = self.runtime_dir.join("outgoing").join(format!("{blob_id}.img"));
+        if fallback.exists() {
+            return Some(fallback.to_string_lossy().into_owned());
+        }
+        None
+    }
+
+    fn matches_filter(item: &ClipItem, filter: FilterKind) -> bool {
+        match filter {
+            FilterKind::All => true,
+            FilterKind::Pinned => item.pinned,
+            FilterKind::Text => matches!(item.kind, ClipKind::Text { .. } | ClipKind::Character { .. }),
+            FilterKind::Images => matches!(item.kind, ClipKind::Image { .. }),
+            FilterKind::Links => matches!(item.kind, ClipKind::Link { .. }),
+            FilterKind::Code => matches!(item.kind, ClipKind::Code { .. }),
+            FilterKind::Files => matches!(item.kind, ClipKind::File { .. }),
+            FilterKind::Colors => matches!(item.kind, ClipKind::Color { .. }),
+            FilterKind::Tag(t) => item.tag == Some(t),
+        }
+    }
+
+    fn score_item(item: &ClipItem, tokens: &[String]) -> Option<i32> {
+        if tokens.is_empty() {
+            return Some(if item.pinned { 100 } else { 0 });
+        }
+        let hay_text = normalize_fold(&item.text);
+        let hay_prev = normalize_fold(&item.preview);
+        let hay_app = normalize_fold(&item.source_app);
+        let hay_tag = item.tag.map(|t| t.label().to_ascii_lowercase()).unwrap_or_default();
+        let hay_kind = match &item.kind {
+            ClipKind::Code { language, .. } => format!("code {}", language.to_ascii_lowercase()),
+            ClipKind::Link { domain, .. } => format!("link {}", domain.to_ascii_lowercase()),
+            ClipKind::Color { hex, rgb, hsl, .. } => format!("color {} {} {}", hex.to_ascii_lowercase(), rgb, hsl),
+            ClipKind::Image { .. } => "image picture screenshot".into(),
+            ClipKind::File { paths, .. } => format!("file {}", paths.join(" ").to_ascii_lowercase()),
+            ClipKind::Character { codepoint } => format!("emoji char {}", codepoint.to_ascii_lowercase()),
+            ClipKind::Text { .. } => "text".into(),
+        };
+
+        let mut score = if item.pinned { 25 } else { 0 };
+        for tok in tokens {
+            if hay_prev.starts_with(tok) {
+                score += 60;
+            } else if hay_prev.contains(tok) {
+                score += 40;
+            } else if hay_text.contains(tok) {
+                score += 25;
+            } else if hay_kind.contains(tok) || hay_app.contains(tok) || hay_tag.contains(tok) {
+                score += 18;
+            } else {
+                return None;
+            }
+        }
+        Some(score)
+    }
+
+    pub fn handle(&mut self, req: Request) -> Reply {
+        match req {
+            Request::Ping => Reply::Pong,
+            Request::Status => {
+                let pinned_count = self.items.iter().filter(|i| i.pinned).count();
+                let blob_count = self
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.kind, ClipKind::Image { .. }))
+                    .count();
+                Reply::Status(StatusInfo {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    item_count: self.items.len(),
+                    pinned_count,
+                    blob_count,
+                    keyring_status: self.keyring_status.clone(),
+                    encrypted: self.key.is_some(),
+                    paused: self.settings.paused,
+                })
+            }
+            Request::GetSettings => Reply::Settings(self.settings.clone()),
+            Request::UpdateSettings { settings } => {
+                self.settings = settings;
+                save_settings(&self.config_dir, &self.settings);
+                self.enforce_limit();
+                self.persist();
+                Reply::Settings(self.settings.clone())
+            }
+            Request::PushClip { mime, text, html, image_path, source_app, sensitive } => {
+                self.push_clip(mime, text, html, image_path, source_app, sensitive)
+            }
+            Request::List { query, filter, limit } => {
+                let norm = normalize_fold(query.trim());
+                let tokens: Vec<String> = norm.split_whitespace().map(str::to_string).collect();
+                let mut scored: Vec<(i32, u64, u64, &ClipItem)> = self
+                    .items
+                    .iter()
+                    .filter(|it| Self::matches_filter(it, filter))
+                    .filter_map(|it| {
+                        let s = Self::score_item(it, &tokens)?;
+                        Some((s, it.used_at, it.id, it))
+                    })
+                    .collect();
+
+                if tokens.is_empty() {
+                    scored.sort_by(|a, b| b.3.pinned.cmp(&a.3.pinned).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                } else {
+                    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                }
+
+                let limit = limit.clamp(1, 500);
+                let items: Vec<ClipItem> = scored.into_iter().take(limit).map(|x| x.3.clone()).collect();
+                let pinned_total = self.items.iter().filter(|i| i.pinned).count();
+                Reply::Items {
+                    items,
+                    total: self.items.len(),
+                    pinned_total,
+                }
+            }
+            Request::GetItem { id } => {
+                let Some(item) = self.items.iter().find(|i| i.id == id).cloned() else {
+                    return Reply::Error { message: "item not found".into() };
+                };
+                let image_file = self.materialize_image(&item);
+                Reply::Item { item, image_file }
+            }
+            Request::Touch { id } => {
+                if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                    it.used_at = now_secs();
+                    self.persist();
+                    Reply::Ack
+                } else {
+                    Reply::Error { message: "item not found".into() }
+                }
+            }
+            Request::TogglePin { id } => {
+                if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                    it.pinned = !it.pinned;
+                    self.persist();
+                    Reply::Ack
+                } else {
+                    Reply::Error { message: "item not found".into() }
+                }
+            }
+            Request::SetTag { id, tag } => {
+                if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
+                    it.tag = tag;
+                    self.persist();
+                    Reply::Ack
+                } else {
+                    Reply::Error { message: "item not found".into() }
+                }
+            }
+            Request::Delete { id } => {
+                let before = self.items.len();
+                self.items.retain(|i| i.id != id);
+                if self.items.len() != before {
+                    self.gc_blobs();
+                    self.persist();
+                }
+                Reply::Ack
+            }
+            Request::ClearUnpinned => {
+                self.items.retain(|i| i.pinned);
+                self.gc_blobs();
+                self.persist();
+                Reply::Ack
+            }
+            Request::WipeAll => {
+                self.items.clear();
+                self.gc_blobs();
+                let _ = fs::remove_file(self.data_dir.join("vault.enc"));
+                let _ = fs::remove_dir_all(self.runtime_dir.join("outgoing"));
+                let _ = fs::create_dir_all(self.runtime_dir.join("outgoing"));
+                Reply::Ack
+            }
+        }
+    }
+}
+
+fn load_settings(config_dir: &PathBuf) -> AppSettings {
+    let p = config_dir.join("settings.json");
+    match fs::read(&p) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => AppSettings::default(),
+    }
+}
+
+fn save_settings(config_dir: &PathBuf, settings: &AppSettings) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
+        let _ = store::write_private(&config_dir.join("settings.json"), &bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipv_proto::TagColor;
+
+    #[test]
+    fn dedup_pin_preservation_and_eviction() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let Reply::Pushed { id: Some(id1), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("first clip".into()),
+            html: None,
+            image_path: None,
+            source_app: "kitty".into(),
+            sensitive: false,
+        }) else { panic!() };
+
+        st.handle(Request::TogglePin { id: id1 });
+        st.handle(Request::SetTag { id: id1, tag: Some(TagColor::Teal) });
+
+        // Re-pushing same text preserves pin and tag and doesn't duplicate
+        let Reply::Pushed { id: Some(id_dup), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("first clip".into()),
+            html: None,
+            image_path: None,
+            source_app: "kitty".into(),
+            sensitive: false,
+        }) else { panic!() };
+        assert_eq!(id1, id_dup);
+
+        // Push 12 more items with max_items = 10 -> pinned item must survive!
+        let mut settings = AppSettings::default();
+        settings.max_items = 10;
+        st.handle(Request::UpdateSettings { settings });
+
+        for i in 0..12 {
+            st.handle(Request::PushClip {
+                mime: "text/plain".into(),
+                text: Some(format!("item {i}")),
+                html: None,
+                image_path: None,
+                source_app: "firefox".into(),
+                sensitive: false,
+            });
+        }
+
+        let Reply::Items { items, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+
+        assert_eq!(items.len(), 11); // 10 unpinned + 1 pinned
+        let pinned = items.iter().find(|i| i.id == id1).unwrap();
+        assert!(pinned.pinned);
+        assert_eq!(pinned.tag, Some(TagColor::Teal));
+    }
+
+    #[test]
+    fn search_and_clear_unpinned() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let Reply::Pushed { id: Some(pin_id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("#3B82F6".into()),
+            html: None,
+            image_path: None,
+            source_app: "figma".into(),
+            sensitive: false,
+        }) else { panic!() };
+        st.handle(Request::TogglePin { id: pin_id });
+
+        st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("https://github.com/boerdereinar/copyous".into()),
+            html: None,
+            image_path: None,
+            source_app: "chrome".into(),
+            sensitive: false,
+        });
+
+        let Reply::Items { items, .. } = st.handle(Request::List {
+            query: "copyous".into(),
+            filter: FilterKind::Links,
+            limit: 20,
+        }) else { panic!() };
+        assert_eq!(items.len(), 1);
+
+        st.handle(Request::ClearUnpinned);
+        let Reply::Items { items, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 20,
+        }) else { panic!() };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, pin_id);
+    }
+}

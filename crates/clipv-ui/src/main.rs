@@ -371,6 +371,9 @@ impl ClipVApp {
                     let cx = ((ww - PANEL_W) / 2).max(MARGIN) as f64;
                     let cy = ((wh - PANEL_H) / 2).max(MARGIN) as f64;
                     me.move_panel(cx, cy);
+                    // The second press also starts a drag; keep it anchored to
+                    // the new spot so a tiny mouse move cannot snap the panel back.
+                    me.drag_origin.set((cx, cy));
                 }
             });
         }
@@ -837,7 +840,7 @@ impl ClipVApp {
         }
         if self.shown.get() {
             if glass_on {
-                self.glass.start();
+                self.glass.start(self.panel_rect());
             } else {
                 self.glass.stop();
             }
@@ -863,11 +866,16 @@ impl ClipVApp {
         }
     }
 
+    fn panel_rect(&self) -> (f64, f64, f64, f64) {
+        let (x, y) = self.panel_pos.get();
+        (x.round(), y.round(), PANEL_W as f64, PANEL_H as f64)
+    }
+
     fn move_panel(&self, x: f64, y: f64) {
         self.panel_pos.set((x, y));
         self.overlay.queue_allocate();
         if self.settings.borrow().glass_enabled && self.shown.get() {
-            self.glass.refresh();
+            self.glass.refresh_at(self.panel_rect());
         }
     }
 
@@ -891,11 +899,9 @@ impl ClipVApp {
             source: AnchorSource::Pointer,
         };
         let (nx, ny) = compute_popup_pos(ptr_anchor, AnchorMode::Pointer, PANEL_W, PANEL_H, MARGIN);
-        self.move_panel(nx as f64, ny as f64);
+        // Visible first, so the blur is sent straight to the new spot.
         self.chrome.panel.set_opacity(1.0);
-        if self.settings.borrow().glass_enabled {
-            self.glass.refresh();
-        }
+        self.move_panel(nx as f64, ny as f64);
         if std::env::var_os("CLIPV_DEBUG").is_some() {
             eprintln!("clipv-ui: motion pointer snap ({sx:.0},{sy:.0}) -> ({nx},{ny})");
         }
@@ -967,7 +973,7 @@ impl ClipVApp {
             self.win.maximize();
             self.win.present();
             if self.settings.borrow().glass_enabled {
-                self.glass.start();
+                self.glass.start(self.panel_rect());
             } else {
                 self.glass.stop();
             }
@@ -1011,7 +1017,7 @@ impl ClipVApp {
             self.win.maximize();
             self.win.present();
             if self.settings.borrow().glass_enabled {
-                self.glass.start();
+                self.glass.start(self.panel_rect());
             } else {
                 self.glass.stop();
             }
@@ -1024,7 +1030,7 @@ impl ClipVApp {
                     me.pending_pointer_snap.set(false);
                     me.chrome.panel.set_opacity(1.0);
                     if me.settings.borrow().glass_enabled {
-                        me.glass.refresh();
+                        me.glass.refresh_at(me.panel_rect());
                     }
                 }
             });
@@ -1577,36 +1583,78 @@ impl ClipVApp {
 fn attach_drag_handlers(me: &Rc<ClipVApp>, widget: &impl IsA<gtk::Widget>) {
     widget.set_cursor(gdk::Cursor::from_name("grab", None).as_ref());
     let drag = gtk::GestureDrag::new();
+    // The handle moves together with the panel, so the gesture's own offsets
+    // (measured relative to the handle) shrink as the panel catches up and the
+    // panel would jitter. Measure the pointer against the fixed overlay instead.
+    let pointer_in_overlay = {
+        let app = Rc::clone(me);
+        let w: gtk::Widget = widget.clone().upcast();
+        move |x: f64, y: f64| -> Option<(f64, f64)> {
+            w.compute_point(&app.overlay, &gtk::graphene::Point::new(x as f32, y as f32))
+                .map(|p| (p.x() as f64, p.y() as f64))
+        }
+    };
+    let press_at: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+    let moved = Rc::new(Cell::new(false));
     {
         let app = Rc::clone(me);
         let w: gtk::Widget = widget.clone().upcast();
-        drag.connect_drag_begin(move |_, _, _| {
+        let to_overlay = pointer_in_overlay.clone();
+        let press_at = Rc::clone(&press_at);
+        let moved = Rc::clone(&moved);
+        drag.connect_drag_begin(move |_, sx, sy| {
             app.dragging.set(true);
+            app.just_dragged.set(false);
+            moved.set(false);
             app.drag_origin.set(app.panel_pos.get());
+            press_at.set(to_overlay(sx, sy));
             w.set_cursor(gdk::Cursor::from_name("grabbing", None).as_ref());
         });
     }
     {
         let app = Rc::clone(me);
-        drag.connect_drag_update(move |_, dx, dy| {
+        let to_overlay = pointer_in_overlay.clone();
+        let press_at = Rc::clone(&press_at);
+        let moved = Rc::clone(&moved);
+        drag.connect_drag_update(move |g, dx, dy| {
+            let (Some((sx, sy)), Some((px0, py0))) = (g.start_point(), press_at.get()) else {
+                return;
+            };
+            let Some((px, py)) = to_overlay(sx + dx, sy + dy) else { return };
+            let (mx, my) = (px - px0, py - py0);
+            if mx.abs() > 2.0 || my.abs() > 2.0 {
+                moved.set(true);
+            }
+            if !moved.get() {
+                return; // a plain click on the header must not nudge the panel
+            }
             let (ox, oy) = app.drag_origin.get();
             let (ww, wh) = app.canvas_size();
             let max_x = (ww - PANEL_W - 8).max(8) as f64;
             let max_y = (wh - PANEL_H - 8).max(8) as f64;
-            let nx = (ox + dx).clamp(8.0, max_x);
-            let ny = (oy + dy).clamp(8.0, max_y);
-            app.move_panel(nx, ny);
+            let nx = (ox + mx).clamp(8.0, max_x).round();
+            let ny = (oy + my).clamp(8.0, max_y).round();
+            if (nx, ny) != app.panel_pos.get() {
+                app.move_panel(nx, ny);
+            }
         });
     }
     {
         let app = Rc::clone(me);
         let w: gtk::Widget = widget.clone().upcast();
-        drag.connect_drag_end(move |_, dx, dy| {
+        let press_at = Rc::clone(&press_at);
+        let moved = Rc::clone(&moved);
+        drag.connect_drag_end(move |_, _, _| {
             app.dragging.set(false);
-            if dx.abs() > 2.0 || dy.abs() > 2.0 {
-                app.just_dragged.set(true);
-            }
+            press_at.set(None);
             w.set_cursor(gdk::Cursor::from_name("grab", None).as_ref());
+            if moved.get() {
+                // Swallow the click that ends the drag (it may land outside the
+                // panel), but never let the flag eat a later, real click.
+                app.just_dragged.set(true);
+                let app2 = Rc::clone(&app);
+                glib::idle_add_local_once(move || app2.just_dragged.set(false));
+            }
         });
     }
     widget.add_controller(drag);

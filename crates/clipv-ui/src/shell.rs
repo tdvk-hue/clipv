@@ -240,9 +240,20 @@ impl GlassTracker {
         });
     }
 
-    pub fn start(self: &Rc<Self>) {
+    /// Where the pane is about to be drawn (`x, y, w, h` in window
+    /// coordinates). Its measured bounds still describe the previous frame, so
+    /// using them would put the blur in the old spot for a moment.
+    fn rects_at(&self, (x, y, w, h): (f64, f64, f64, f64)) -> Vec<(f64, f64, f64, f64, f64, f64)> {
+        if !self.pane.is_visible() || self.pane.opacity() < 0.5 {
+            return Vec::new();
+        }
+        let (ox, oy) = self.window.surface_transform();
+        vec![(x + ox, y + oy, w, h, self.radius, 1.0)]
+    }
+
+    pub fn start(self: &Rc<Self>, upcoming: (f64, f64, f64, f64)) {
         self.sent.borrow_mut().clear();
-        let r = self.current_rects();
+        let r = self.rects_at(upcoming);
         if !r.is_empty() {
             self.send(r);
         }
@@ -263,6 +274,14 @@ impl GlassTracker {
 
     pub fn refresh(self: &Rc<Self>) {
         let r = self.current_rects();
+        if !r.is_empty() {
+            self.send(r);
+        }
+    }
+
+    /// Sends the blur to where the pane is moving, in step with the move.
+    pub fn refresh_at(self: &Rc<Self>, upcoming: (f64, f64, f64, f64)) {
+        let r = self.rects_at(upcoming);
         if !r.is_empty() {
             self.send(r);
         }

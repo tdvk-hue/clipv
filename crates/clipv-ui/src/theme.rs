@@ -50,13 +50,13 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
 
 /* ==================== DARK THEME ==================== */
 .dark-theme .clipv-panel {
-  background-color: rgba(18, 20, 26, 0.97);
+  background-color: rgba(16, 17, 22, 0.96);
   background-image: linear-gradient(to bottom, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.0) 30%);
   border: 1px solid rgba(255, 255, 255, 0.11);
   box-shadow: 0 26px 68px rgba(0, 0, 0, 0.65), 0 4px 16px rgba(0, 0, 0, 0.42);
 }
 .dark-theme .clipv-panel.glass {
-  background-color: rgba(18, 20, 26, 0.86);
+  background-color: rgba(16, 17, 22, 0.80);
 }
 
 .dark-theme .clipv-title { color: rgba(243, 244, 246, 0.96); font-size: 13px; font-weight: 700; letter-spacing: 0.15px; }
@@ -143,20 +143,20 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
 }
 
 .dark-theme .clip-card {
-  background-color: rgba(30, 33, 44, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.075);
   border-radius: 13px;
   padding: 8px 10px;
   transition: background-color 110ms ease-out, border-color 110ms ease-out;
 }
 .dark-theme .clip-card:hover {
-  background-color: rgba(40, 44, 58, 0.88);
-  border-color: rgba(255, 255, 255, 0.16);
+  background-color: rgba(255, 255, 255, 0.078);
+  border-color: rgba(255, 255, 255, 0.14);
 }
 .dark-theme .clip-card.selected {
-  background-color: rgba(37, 99, 235, 0.24);
-  border-color: rgba(96, 165, 250, 0.62);
-  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.20), 0 4px 16px rgba(37, 99, 235, 0.14);
+  background-color: rgba(96, 165, 250, 0.14);
+  border-color: rgba(96, 165, 250, 0.52);
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.18), 0 4px 16px rgba(37, 99, 235, 0.12);
 }
 
 .dark-theme .clip-text { color: rgba(243, 244, 246, 0.95); font-size: 13px; }
@@ -244,8 +244,8 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
 .dark-theme .emoji-tile {
   min-width: 36px; min-height: 36px; padding: 2px;
   border-radius: 10px;
-  background-color: rgba(34, 38, 50, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid transparent;
   font-size: 19px;
   box-shadow: none;
 }
@@ -455,7 +455,7 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
 .light-theme .emoji-tile {
   min-width: 36px; min-height: 36px; padding: 2px;
   border-radius: 10px;
-  background-color: rgba(255, 255, 255, 0.78);
+  background-color: rgba(255, 255, 255, 0.72);
   border: 1px solid rgba(15, 23, 42, 0.07);
   font-size: 19px;
   box-shadow: none;
@@ -801,11 +801,11 @@ scrollbar slider { min-width: 5px; border-radius: 3px; background-color: rgba(12
 "#;
 
 pub fn dynamic_css(settings: &AppSettings, is_dark: bool) -> String {
-    let op = settings.panel_opacity.clamp(0.55, 0.98);
+    let op = settings.panel_opacity.clamp(0.45, 0.98);
     let mut css = String::new();
     if is_dark {
         css.push_str(&format!(
-            ".dark-theme .clipv-panel.glass {{ background-color: rgba(18, 20, 26, {op:.3}); }}\n"
+            ".dark-theme .clipv-panel.glass {{ background-color: rgba(16, 17, 22, {op:.3}); }}\n"
         ));
     } else {
         let light_op = (op + 0.08).clamp(0.55, 0.98);

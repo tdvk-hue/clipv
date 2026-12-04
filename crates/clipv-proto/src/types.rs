@@ -207,7 +207,7 @@ impl Default for AppSettings {
             max_items: 250,
             max_image_mb: 15,
             glass_enabled: true,
-            panel_opacity: 0.86,
+            panel_opacity: 0.78,
             paused: false,
             ignored_apps: vec![
                 "bitwarden".into(),

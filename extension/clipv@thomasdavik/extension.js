@@ -47,6 +47,9 @@ const IFACE = `
       <arg type="b" direction="in" name="is_file_path"/>
       <arg type="b" direction="in" name="auto_paste"/>
     </method>
+    <method name="RefocusAndPaste">
+      <arg type="b" direction="in" name="auto_paste"/>
+    </method>
   </interface>
 </node>`;
 
@@ -414,6 +417,35 @@ export default class ClipVBridge extends Extension {
         invocation.return_value(null);
     }
 
+    _scheduleRefocusAndPaste(autoPaste) {
+        const targetWin = this._lastFocusWin;
+        if (targetWin && targetWin.get_compositor_private?.()) {
+            try {
+                Main.activateWindow(targetWin, global.display.get_current_time_roundtrip());
+            } catch { /* window closed */ }
+        }
+        if (autoPaste) {
+            if (this._pasteTimerId) {
+                GLib.source_remove(this._pasteTimerId);
+                this._pasteTimerId = 0;
+            }
+            this._pasteTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 65, () => {
+                this._pasteTimerId = 0;
+                this._injectPaste(targetWin);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    async RefocusAndPasteAsync([autoPaste], invocation) {
+        if (!await this._ensureAllowed(invocation))
+            return;
+
+        this._suppressUntilUs = GLib.get_monotonic_time() + 700_000;
+        invocation.return_value(null);
+        this._scheduleRefocusAndPaste(autoPaste);
+    }
+
     async PasteItemAsync([mime, contentOrPath, isFilePath, autoPaste], invocation) {
         if (!await this._ensureAllowed(invocation))
             return;
@@ -436,26 +468,8 @@ export default class ClipVBridge extends Extension {
             console.warn(`ClipV: clipboard set failed: ${e.message}`);
         }
 
-        const targetWin = this._lastFocusWin;
-        if (targetWin && targetWin.get_compositor_private?.()) {
-            try {
-                Main.activateWindow(targetWin, global.display.get_current_time_roundtrip());
-            } catch { /* window closed */ }
-        }
-
         invocation.return_value(null);
-
-        if (autoPaste) {
-            if (this._pasteTimerId) {
-                GLib.source_remove(this._pasteTimerId);
-                this._pasteTimerId = 0;
-            }
-            this._pasteTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 65, () => {
-                this._pasteTimerId = 0;
-                this._injectPaste(targetWin);
-                return GLib.SOURCE_REMOVE;
-            });
-        }
+        this._scheduleRefocusAndPaste(autoPaste);
     }
 
     _injectPaste(targetWin) {
@@ -551,15 +565,35 @@ export default class ClipVBridge extends Extension {
         }
 
         if (mimes.some(m => m.startsWith('text/plain') || m === 'UTF8_STRING' || m === 'STRING')) {
+            const hasHtml = mimes.includes('text/html');
             clipboard.get_text(St.ClipboardType.CLIPBOARD, (_cb, text) => {
                 if (!text)
                     return;
-                this._pushToDaemon({
-                    op: 'push_clip',
-                    mime: 'text/plain',
-                    text,
-                    source_app: sourceApp,
-                    sensitive: false,
+                if (!hasHtml) {
+                    this._pushToDaemon({
+                        op: 'push_clip',
+                        mime: 'text/plain',
+                        text,
+                        source_app: sourceApp,
+                        sensitive: false,
+                    });
+                    return;
+                }
+                clipboard.get_content(St.ClipboardType.CLIPBOARD, 'text/html', (_cb2, bytes) => {
+                    let html = null;
+                    if (bytes) {
+                        const data = bytes.get_data();
+                        if (data && data.length > 0 && data.length <= 512 * 1024)
+                            html = new TextDecoder().decode(data);
+                    }
+                    this._pushToDaemon({
+                        op: 'push_clip',
+                        mime: 'text/plain',
+                        text,
+                        html,
+                        source_app: sourceApp,
+                        sensitive: false,
+                    });
                 });
             });
         }

@@ -1,3 +1,5 @@
+use clipv_proto::search::fuzzy_token_score;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmojiCategory {
     All,
@@ -153,17 +155,26 @@ pub fn filter_entries(query: &str, cat: EmojiCategory) -> Vec<&'static EmojiEntr
         .map(|s| s.to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    ENTRIES
+    let mut scored: Vec<(i32, usize, &'static EmojiEntry)> = ENTRIES
         .iter()
-        .filter(|e| cat == EmojiCategory::All || e.category == cat)
-        .filter(|e| {
+        .enumerate()
+        .filter(|(_, e)| cat == EmojiCategory::All || e.category == cat)
+        .filter_map(|(idx, e)| {
             if tokens.is_empty() {
-                return true;
+                return Some((0, idx, e));
             }
-            let hay = format!("{} {} {}", e.glyph, e.name.to_lowercase(), e.keywords);
-            tokens.iter().all(|t| hay.contains(t.as_str()))
+            let hay = format!("{} {} {}", e.name.to_lowercase(), e.keywords, e.glyph);
+            let mut total = 0;
+            for tok in &tokens {
+                total += fuzzy_token_score(&hay, tok)?;
+            }
+            Some((total, idx, e))
         })
-        .collect()
+        .collect();
+    if !tokens.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
+    scored.into_iter().map(|x| x.2).collect()
 }
 
 #[cfg(test)]
@@ -174,6 +185,9 @@ mod tests {
     fn filters_emoji_and_symbols() {
         let rust = filter_entries("rust", EmojiCategory::All);
         assert!(rust.iter().any(|e| e.glyph == "🦀"));
+
+        let typo = filter_entries("rokket", EmojiCategory::All);
+        assert!(typo.iter().any(|e| e.glyph == "🚀"));
 
         let arrows = filter_entries("arrow", EmojiCategory::Symbols);
         assert!(arrows.iter().any(|e| e.glyph == "→"));

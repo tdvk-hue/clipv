@@ -98,6 +98,15 @@ pub fn build_card(
     }
     top.append(&kind_lbl);
 
+    if item.html.is_some() && matches!(item.kind, ClipKind::Text { .. } | ClipKind::Link { .. }) {
+        let rich_lbl = gtk::Label::new(Some("Rich"));
+        rich_lbl.add_css_class("kind-badge");
+        rich_lbl.add_css_class("link");
+        rich_lbl.set_valign(gtk::Align::Center);
+        rich_lbl.set_tooltip_text(Some("Rich formatting preserved (Shift+Enter for plain text)"));
+        top.append(&rich_lbl);
+    }
+
     if let Some(tag) = item.tag {
         let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         dot.add_css_class("tag-dot");
@@ -357,37 +366,36 @@ pub fn build_card(
             row.append(&info);
             card.append(&row);
         }
-        ClipKind::Image { width, height, bytes, .. } => {
+        ClipKind::Image { width, height, bytes, blob_id, .. } => {
             let dim = if *width > 0 && *height > 0 {
                 format!("{width} × {height} · {}", format_bytes(*bytes))
             } else {
                 format_bytes(*bytes)
             };
-            if let Some(tex) = image_texture {
-                let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
-                wrap.add_css_class("img-thumb-wrap");
-                wrap.set_overflow(gtk::Overflow::Hidden);
+            let wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            wrap.add_css_class("img-thumb-wrap");
+            wrap.set_overflow(gtk::Overflow::Hidden);
 
-                let overlay = gtk::Overlay::new();
-                let pic = gtk::Picture::for_paintable(tex);
-                pic.set_content_fit(gtk::ContentFit::Cover);
-                pic.set_can_shrink(true);
-                pic.set_size_request(-1, 74);
-                overlay.set_child(Some(&pic));
-
-                let pill = gtk::Label::new(Some(&dim));
-                pill.add_css_class("img-overlay-pill");
-                pill.set_halign(gtk::Align::End);
-                pill.set_valign(gtk::Align::End);
-                overlay.add_overlay(&pill);
-
-                wrap.append(&overlay);
-                card.append(&wrap);
+            let overlay = gtk::Overlay::new();
+            let pic = if let Some(tex) = image_texture {
+                gtk::Picture::for_paintable(tex)
             } else {
-                let sub = gtk::Label::builder().label(&dim).xalign(0.0).build();
-                sub.add_css_class("clip-meta");
-                card.append(&sub);
-            }
+                gtk::Picture::new()
+            };
+            pic.set_widget_name(&format!("img-pic-{blob_id}"));
+            pic.set_content_fit(gtk::ContentFit::Cover);
+            pic.set_can_shrink(true);
+            pic.set_size_request(-1, 74);
+            overlay.set_child(Some(&pic));
+
+            let pill = gtk::Label::new(Some(&dim));
+            pill.add_css_class("img-overlay-pill");
+            pill.set_halign(gtk::Align::End);
+            pill.set_valign(gtk::Align::End);
+            overlay.add_overlay(&pill);
+
+            wrap.append(&overlay);
+            card.append(&wrap);
         }
         ClipKind::File { paths, count } => {
             let first = paths.first().map(String::as_str).unwrap_or("");

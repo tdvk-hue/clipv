@@ -3,6 +3,7 @@ use crate::store::{self, Key, Loaded, VAULT_VERSION, VaultSnapshot};
 use clipv_proto::classify::{classify_text, image_dimensions, sanitize_display};
 use clipv_proto::ipc::{Reply, Request, runtime_dir};
 use clipv_proto::privacy::should_ignore_clip;
+use clipv_proto::search::fuzzy_token_score;
 use clipv_proto::{
     AppSettings, ClipItem, ClipKind, FilterKind, StatusInfo, sha256_hex,
 };
@@ -47,11 +48,15 @@ pub struct State {
     vault_loaded: bool,
     keyring_status: String,
     next_id: u64,
+    revision: u64,
     items: Vec<ClipItem>,
     settings: AppSettings,
 }
 
 impl State {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     pub fn load() -> Self {
         let data_dir = data_dir();
         let config_dir = config_dir();
@@ -97,6 +102,7 @@ impl State {
             vault_loaded,
             keyring_status,
             next_id,
+            revision: 1,
             items,
             settings,
         };
@@ -125,6 +131,7 @@ impl State {
             vault_loaded: true,
             keyring_status: "ready (test)".into(),
             next_id: 1,
+            revision: 1,
             items: Vec::new(),
             settings: AppSettings::default(),
         }
@@ -148,6 +155,7 @@ impl State {
             vault_loaded: false,
             keyring_status: "locked (test)".into(),
             next_id: 1,
+            revision: 1,
             items: Vec::new(),
             settings: AppSettings::default(),
         }
@@ -320,6 +328,7 @@ impl State {
                     existing.source_app = sanitize_display(&source_app);
                 }
                 let id = existing.id;
+                self.revision += 1;
                 self.persist();
                 return Reply::Pushed { id: Some(id), ignored: false };
             }
@@ -364,6 +373,7 @@ impl State {
             };
             self.items.insert(0, item);
             self.enforce_limit();
+            self.revision += 1;
             self.persist();
             return Reply::Pushed { id: Some(id), ignored: false };
         }
@@ -383,7 +393,11 @@ impl State {
             if !source_app.is_empty() {
                 existing.source_app = sanitize_display(&source_app);
             }
+            if existing.html.is_none() && html.is_some() {
+                existing.html = html;
+            }
             let id = existing.id;
+            self.revision += 1;
             self.persist();
             return Reply::Pushed { id: Some(id), ignored: false };
         }
@@ -407,6 +421,7 @@ impl State {
         };
         self.items.insert(0, item);
         self.enforce_limit();
+        self.revision += 1;
         self.persist();
         Reply::Pushed { id: Some(id), ignored: false }
     }
@@ -475,14 +490,18 @@ impl State {
 
         let mut score = if item.pinned { 25 } else { 0 };
         for tok in tokens {
-            if hay_prev.starts_with(tok) {
-                score += 60;
-            } else if hay_prev.contains(tok) {
-                score += 40;
-            } else if hay_text.contains(tok) {
-                score += 25;
-            } else if hay_kind.contains(tok) || hay_app.contains(tok) || hay_tag.contains(tok) {
-                score += 18;
+            let best = [
+                fuzzy_token_score(&hay_prev, tok).map(|s| s + 20),
+                fuzzy_token_score(&hay_text, tok),
+                fuzzy_token_score(&hay_kind, tok).map(|s| s.min(36)),
+                fuzzy_token_score(&hay_app, tok).map(|s| s.min(34)),
+                fuzzy_token_score(&hay_tag, tok).map(|s| s.min(34)),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(s) = best {
+                score += s;
             } else {
                 return None;
             }
@@ -493,6 +512,7 @@ impl State {
     pub fn handle(&mut self, req: Request) -> Reply {
         match req {
             Request::Ping => Reply::Pong,
+            Request::Subscribe => Reply::Changed { version: self.revision },
             Request::Status => {
                 let pinned_count = self.items.iter().filter(|i| i.pinned).count();
                 let blob_count = self
@@ -515,6 +535,7 @@ impl State {
                 self.settings = settings;
                 save_settings(&self.config_dir, &self.settings);
                 self.enforce_limit();
+                self.revision += 1;
                 self.persist();
                 Reply::Settings(self.settings.clone())
             }
@@ -540,7 +561,7 @@ impl State {
                     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
                 }
 
-                let limit = limit.clamp(1, 500);
+                let limit = limit.clamp(1, 1000);
                 let items: Vec<ClipItem> = scored.into_iter().take(limit).map(|x| x.3.clone()).collect();
                 let pinned_total = self.items.iter().filter(|i| i.pinned).count();
                 Reply::Items {
@@ -568,6 +589,7 @@ impl State {
             Request::TogglePin { id } => {
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                     it.pinned = !it.pinned;
+                    self.revision += 1;
                     self.persist();
                     Reply::Ack
                 } else {
@@ -577,6 +599,7 @@ impl State {
             Request::SetTag { id, tag } => {
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                     it.tag = tag;
+                    self.revision += 1;
                     self.persist();
                     Reply::Ack
                 } else {
@@ -610,6 +633,7 @@ impl State {
                     it.used_at = now_secs();
                 }
                 self.gc_blobs();
+                self.revision += 1;
                 self.persist();
                 Reply::Ack
             }
@@ -618,14 +642,19 @@ impl State {
                 self.items.retain(|i| i.id != id);
                 if self.items.len() != before {
                     self.gc_blobs();
+                    self.revision += 1;
                     self.persist();
                 }
                 Reply::Ack
             }
             Request::ClearUnpinned => {
+                let before = self.items.len();
                 self.items.retain(|i| i.pinned);
-                self.gc_blobs();
-                self.persist();
+                if self.items.len() != before {
+                    self.gc_blobs();
+                    self.revision += 1;
+                    self.persist();
+                }
                 Reply::Ack
             }
             Request::WipeAll => {
@@ -634,6 +663,7 @@ impl State {
                 let _ = fs::remove_file(self.data_dir.join("vault.enc"));
                 let _ = fs::remove_dir_all(self.runtime_dir.join("outgoing"));
                 let _ = fs::create_dir_all(self.runtime_dir.join("outgoing"));
+                self.revision += 1;
                 Reply::Ack
             }
         }
@@ -863,5 +893,29 @@ mod tests {
         st.handle(Request::Delete { id: img_id });
         assert!(!out_path.exists());
         assert!(!enc_blob.exists());
+    }
+
+    #[test]
+    fn fuzzy_and_typo_search_finds_clips() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some("https://github.com/boerdereinar/copyous".into()),
+            html: None,
+            image_path: None,
+            source_app: "chrome".into(),
+            sensitive: false,
+        });
+
+        let Reply::Items { items, .. } = st.handle(Request::List {
+            query: "copous".into(),
+            filter: FilterKind::All,
+            limit: 10,
+        }) else { panic!() };
+        assert_eq!(items.len(), 1);
     }
 }

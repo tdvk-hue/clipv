@@ -16,16 +16,22 @@ use clipv_proto::{
 use editor::{EditorCallbacks, build_editor_view};
 use emoji::EmojiCategory;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib, gsk};
+use gtk::{gdk, gdk_pixbuf, gio, glib, gsk};
 use shell::{GlassTracker, ShellBridge};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 use theme::{PANEL_H, PANEL_RADIUS, PANEL_W, apply_theme_classes, dynamic_css, load_css, resolve_is_dark};
 
 const APP_ID: &str = "local.clipv.ui";
 const MARGIN: i32 = 14;
+const BATCH_SIZE: usize = 30;
+
+thread_local! {
+    static LIVE_RELOAD_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+    static THUMB_DONE_CB: RefCell<Option<Rc<dyn Fn(String, Option<gdk::Texture>)>>> = RefCell::new(None);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -129,7 +135,7 @@ struct PanelChrome {
     filter_scroll: gtk::ScrolledWindow,
     filter_strip: gtk::Box,
     confirm_bar: gtk::Box,
-    body_stack: gtk::Box,
+    body_stack: gtk::Stack,
     list_box: gtk::Box,
     scroller: gtk::ScrolledWindow,
     pause_btn: gtk::Button,
@@ -162,7 +168,10 @@ struct ClipVApp {
     just_dragged: Cell<bool>,
     pending_pointer_snap: Cell<bool>,
     motion_fallback_timer: RefCell<Option<glib::SourceId>>,
+    rendered_count: Cell<usize>,
     tex_cache: RefCell<HashMap<String, gdk::Texture>>,
+    pending_thumbs: RefCell<HashSet<String>>,
+    thumb_pics: RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Picture>>>>,
     search_timer: RefCell<Option<glib::SourceId>>,
     toast_timer: RefCell<Option<glib::SourceId>>,
     _gnome_settings: Option<gio::Settings>,
@@ -248,13 +257,17 @@ impl ClipVApp {
             just_dragged: Cell::new(false),
             pending_pointer_snap: Cell::new(false),
             motion_fallback_timer: RefCell::new(None),
+            rendered_count: Cell::new(0),
             tex_cache: RefCell::new(HashMap::new()),
+            pending_thumbs: RefCell::new(HashSet::new()),
+            thumb_pics: RefCell::new(HashMap::new()),
             search_timer: RefCell::new(None),
             toast_timer: RefCell::new(None),
             _gnome_settings: gnome_settings.clone(),
         });
 
         me.wire_events(gnome_settings);
+        me.register_background_callbacks();
         me.rebuild_filter_pills(&[]);
         WidgetExt::realize(&me.win);
         if std::env::var_os("CLIPV_DEBUG").is_some() {
@@ -485,10 +498,79 @@ impl ClipVApp {
             });
         }
 
+        {
+            let me = Rc::clone(self);
+            self.chrome.scroller.vadjustment().connect_value_changed(move |adj| {
+                if me.mode.get() != ViewMode::Clipboard {
+                    return;
+                }
+                let total = me.items.borrow().len();
+                if me.rendered_count.get() >= total {
+                    return;
+                }
+                if adj.value() + adj.page_size() >= adj.upper() - 240.0 {
+                    me.render_next_batch();
+                }
+            });
+        }
+
         wire_footer_and_header_buttons(self);
     }
 
+    fn register_background_callbacks(self: &Rc<Self>) {
+        let me_live = Rc::clone(self);
+        LIVE_RELOAD_CB.with(|cell| {
+            *cell.borrow_mut() = Some(Rc::new(move || {
+                if me_live.shown.get() && me_live.mode.get() == ViewMode::Clipboard {
+                    me_live.reload_items();
+                }
+            }));
+        });
+
+        let me_thumb = Rc::clone(self);
+        THUMB_DONE_CB.with(|cell| {
+            *cell.borrow_mut() = Some(Rc::new(move |blob_id, tex_opt| {
+                me_thumb.pending_thumbs.borrow_mut().remove(&blob_id);
+                let pics = me_thumb.thumb_pics.borrow_mut().remove(&blob_id).unwrap_or_default();
+                if let Some(tex) = tex_opt {
+                    me_thumb.tex_cache.borrow_mut().insert(blob_id, tex.clone());
+                    for weak in pics {
+                        if let Some(pic) = weak.upgrade() {
+                            pic.set_paintable(Some(&tex));
+                        }
+                    }
+                }
+            }));
+        });
+
+        std::thread::spawn(|| {
+            let mut last_ver = 0u64;
+            loop {
+                if let Ok(mut sub) = Client::subscribe() {
+                    let mut initialized = false;
+                    while let Ok(Some(version)) = sub.next_version() {
+                        if !initialized {
+                            initialized = true;
+                            last_ver = version;
+                        } else if version != last_ver {
+                            last_ver = version;
+                            glib::MainContext::default().invoke(|| {
+                                LIVE_RELOAD_CB.with(|cell| {
+                                    if let Some(cb) = cell.borrow().as_ref() {
+                                        cb();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1200));
+            }
+        });
+    }
+
     fn set_mode(self: &Rc<Self>, next: ViewMode) {
+        let prev = self.mode.get();
         self.mode.set(next);
         self.chrome.confirm_bar.set_visible(false);
 
@@ -525,36 +607,71 @@ impl ClipVApp {
             .search_entry
             .set_key_capture_widget(if is_subview { None::<&gtk::ApplicationWindow> } else { Some(&self.win) });
 
-        while let Some(ch) = self.chrome.body_stack.first_child() {
-            self.chrome.body_stack.remove(&ch);
-        }
-
         match next {
             ViewMode::Clipboard => {
-                self.chrome.body_stack.append(&self.chrome.scroller);
+                let trans = if matches!(prev, ViewMode::Editor(_) | ViewMode::Settings) {
+                    gtk::StackTransitionType::SlideRight
+                } else if prev != next {
+                    gtk::StackTransitionType::Crossfade
+                } else {
+                    gtk::StackTransitionType::None
+                };
+                self.chrome.body_stack.set_transition_type(trans);
+                self.chrome.body_stack.set_visible_child_name("list");
                 self.chrome.hint_lbl.set_text("Enter paste · Shift+Enter plain · Ctrl+E edit · Tab emoji");
                 self.reload_items();
                 self.chrome.search_entry.grab_focus();
+                self.schedule_subview_cleanup();
             }
             ViewMode::Emoji => {
-                self.chrome.body_stack.append(&self.chrome.scroller);
+                let trans = if matches!(prev, ViewMode::Editor(_) | ViewMode::Settings) {
+                    gtk::StackTransitionType::SlideRight
+                } else if prev != next {
+                    gtk::StackTransitionType::Crossfade
+                } else {
+                    gtk::StackTransitionType::None
+                };
+                self.chrome.body_stack.set_transition_type(trans);
+                self.chrome.body_stack.set_visible_child_name("list");
                 self.chrome.hint_lbl.set_text("Enter insert · Arrows move · Tab clipboard · Esc close");
                 self.rebuild_emoji_pills();
                 self.render_emoji_grid();
                 self.chrome.search_entry.grab_focus();
+                self.schedule_subview_cleanup();
             }
             ViewMode::Editor(id) => {
                 if let Some(view) = self.build_editor_for(id) {
-                    self.chrome.body_stack.append(&view);
+                    if let Some(old) = self.chrome.body_stack.child_by_name("subview") {
+                        self.chrome.body_stack.remove(&old);
+                    }
+                    self.chrome.body_stack.add_named(&view, Some("subview"));
+                    self.chrome.body_stack.set_transition_type(gtk::StackTransitionType::SlideLeft);
+                    self.chrome.body_stack.set_visible_child_name("subview");
                 } else {
                     self.set_mode(ViewMode::Clipboard);
                 }
             }
             ViewMode::Settings => {
                 let view = self.build_settings_inline();
-                self.chrome.body_stack.append(&view);
+                if let Some(old) = self.chrome.body_stack.child_by_name("subview") {
+                    self.chrome.body_stack.remove(&old);
+                }
+                self.chrome.body_stack.add_named(&view, Some("subview"));
+                self.chrome.body_stack.set_transition_type(gtk::StackTransitionType::SlideLeft);
+                self.chrome.body_stack.set_visible_child_name("subview");
             }
         }
+    }
+
+    fn schedule_subview_cleanup(self: &Rc<Self>) {
+        let me = Rc::clone(self);
+        glib::timeout_add_local_once(Duration::from_millis(180), move || {
+            if matches!(me.mode.get(), ViewMode::Clipboard | ViewMode::Emoji) {
+                if let Some(old) = me.chrome.body_stack.child_by_name("subview") {
+                    me.chrome.body_stack.remove(&old);
+                }
+            }
+        });
     }
 
     fn build_settings_inline(self: &Rc<Self>) -> gtk::Box {
@@ -714,7 +831,38 @@ impl ClipVApp {
         }
     }
 
-    fn apply_pointer_snap(&self, sx: f64, sy: f64) {
+    fn animate_panel_in(self: &Rc<Self>) {
+        self.chrome.panel.set_opacity(0.0);
+        let weak = Rc::downgrade(self);
+        let start_us = Cell::new(None::<i64>);
+        self.chrome.panel.add_tick_callback(move |panel, clock| {
+            let Some(me) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !me.shown.get() || me.pending_pointer_snap.get() {
+                return glib::ControlFlow::Break;
+            }
+            let now = clock.frame_time();
+            let t0 = match start_us.get() {
+                Some(t) => t,
+                None => {
+                    start_us.set(Some(now));
+                    now
+                }
+            };
+            let t = ((now - t0).max(0) as f64 / 110_000.0).min(1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            panel.set_opacity(eased);
+            if t >= 1.0 {
+                panel.set_opacity(1.0);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn apply_pointer_snap(self: &Rc<Self>, sx: f64, sy: f64) {
         self.pending_pointer_snap.set(false);
         self.cancel_motion_fallback_timer();
         let (ww, wh) = self.canvas_size();
@@ -729,7 +877,7 @@ impl ClipVApp {
         };
         let (nx, ny) = compute_popup_pos(ptr_anchor, AnchorMode::Pointer, PANEL_W, PANEL_H, MARGIN);
         self.move_panel(nx as f64, ny as f64);
-        self.chrome.panel.set_opacity(1.0);
+        self.animate_panel_in();
         if self.settings.borrow().glass_enabled {
             self.glass.refresh();
         }
@@ -794,13 +942,13 @@ impl ClipVApp {
             }
             self.panel_pos.set((px as f64, py as f64));
             self.overlay.queue_allocate();
-            self.chrome.panel.set_opacity(1.0);
             self.pending_pointer_snap.set(false);
 
             self.shown.set(true);
             self.was_active.set(false);
             self.win.maximize();
             self.win.present();
+            self.animate_panel_in();
             if self.settings.borrow().glass_enabled {
                 self.glass.start();
             } else {
@@ -857,7 +1005,7 @@ impl ClipVApp {
                 *me.motion_fallback_timer.borrow_mut() = None;
                 if me.shown.get() && me.pending_pointer_snap.get() {
                     me.pending_pointer_snap.set(false);
-                    me.chrome.panel.set_opacity(1.0);
+                    me.animate_panel_in();
                     if me.settings.borrow().glass_enabled {
                         me.glass.refresh();
                     }
@@ -887,7 +1035,7 @@ impl ClipVApp {
             if let Ok(Reply::Items { items, total: t, pinned_total: pt }) = c.call(&Request::List {
                 query,
                 filter,
-                limit: 120,
+                limit: 500,
             }) {
                 fetched = items;
                 total = t;
@@ -919,9 +1067,10 @@ impl ClipVApp {
         while let Some(ch) = self.chrome.list_box.first_child() {
             self.chrome.list_box.remove(&ch);
         }
+        self.thumb_pics.borrow_mut().clear();
+        self.rendered_count.set(0);
 
-        let items = self.items.borrow();
-        if items.is_empty() {
+        if self.items.borrow().is_empty() {
             let empty = gtk::Label::builder()
                 .label("No matching clips yet.\nCopy text, links, code, colors, files or images.")
                 .justify(gtk::Justification::Center)
@@ -932,13 +1081,43 @@ impl ClipVApp {
             return;
         }
 
+        self.render_next_batch();
+    }
+
+    fn render_next_batch(self: &Rc<Self>) {
+        let items = self.items.borrow();
+        let start = self.rendered_count.get();
+        if start >= items.len() {
+            return;
+        }
+        let end = (start + BATCH_SIZE).min(items.len());
         let cb = self.card_callbacks();
         let sel = self.selected_idx.get();
         let query = self.chrome.search_entry.text().to_string();
         let is_dark = resolve_is_dark(self.settings.borrow().theme);
-        for (idx, item) in items.iter().enumerate() {
-            let tex = self.texture_for_item(item);
-            let card = build_card(item, idx, idx == sel, &query, is_dark, tex.as_ref(), &cb);
+
+        for idx in start..end {
+            let item = &items[idx];
+            let cached_tex = match &item.kind {
+                ClipKind::Image { blob_id, .. } => self.tex_cache.borrow().get(blob_id).cloned(),
+                _ => None,
+            };
+            let card = build_card(item, idx, idx == sel, &query, is_dark, cached_tex.as_ref(), &cb);
+
+            if let ClipKind::Image { blob_id, .. } = &item.kind {
+                if cached_tex.is_none() {
+                    if let Some(pic) = find_named(card.upcast_ref(), &format!("img-pic-{blob_id}"))
+                        .and_then(|w| w.downcast::<gtk::Picture>().ok())
+                    {
+                        self.thumb_pics
+                            .borrow_mut()
+                            .entry(blob_id.clone())
+                            .or_default()
+                            .push(pic.downgrade());
+                    }
+                    self.enqueue_thumb(item.id, blob_id);
+                }
+            }
 
             let click = gtk::GestureClick::new();
             let me = Rc::clone(self);
@@ -967,6 +1146,46 @@ impl ClipVApp {
             card.add_controller(click);
             self.chrome.list_box.append(&card);
         }
+        self.rendered_count.set(end);
+    }
+
+    fn enqueue_thumb(&self, id: ClipId, blob_id: &str) {
+        if !self.pending_thumbs.borrow_mut().insert(blob_id.to_string()) {
+            return;
+        }
+        let bid = blob_id.to_string();
+        std::thread::spawn(move || {
+            let decoded = (|| -> Option<(Vec<u8>, i32, i32, i32, bool)> {
+                let mut c = Client::connect().ok()?;
+                let Reply::Item { image_file: Some(path), .. } = c.call(&Request::GetItem { id }).ok()? else {
+                    return None;
+                };
+                let pb = gdk_pixbuf::Pixbuf::from_file_at_scale(&path, 840, 220, true).ok()?;
+                let w = pb.width();
+                let h = pb.height();
+                let stride = pb.rowstride();
+                let has_alpha = pb.has_alpha();
+                let pixels = pb.read_pixel_bytes().to_vec();
+                Some((pixels, w, h, stride, has_alpha))
+            })();
+
+            glib::MainContext::default().invoke(move || {
+                let tex = decoded.map(|(pixels, w, h, stride, has_alpha)| {
+                    let fmt = if has_alpha {
+                        gdk::MemoryFormat::R8g8b8a8
+                    } else {
+                        gdk::MemoryFormat::R8g8b8
+                    };
+                    let bytes = glib::Bytes::from_owned(pixels);
+                    gdk::MemoryTexture::new(w, h, fmt, &bytes, stride as usize).upcast::<gdk::Texture>()
+                });
+                THUMB_DONE_CB.with(|cell| {
+                    if let Some(cb) = cell.borrow().as_ref() {
+                        cb(bid, tex);
+                    }
+                });
+            });
+        });
     }
 
     fn render_emoji_grid(self: &Rc<Self>) {
@@ -1094,22 +1313,6 @@ impl ClipVApp {
         }
     }
 
-    fn texture_for_item(&self, item: &ClipItem) -> Option<gdk::Texture> {
-        let ClipKind::Image { blob_id, .. } = &item.kind else {
-            return None;
-        };
-        if let Some(t) = self.tex_cache.borrow().get(blob_id) {
-            return Some(t.clone());
-        }
-        let Ok(mut c) = Client::connect() else { return None };
-        let Ok(Reply::Item { image_file: Some(path), .. }) = c.call(&Request::GetItem { id: item.id }) else {
-            return None;
-        };
-        let tex = gdk::Texture::from_filename(&path).ok()?;
-        self.tex_cache.borrow_mut().insert(blob_id.clone(), tex.clone());
-        Some(tex)
-    }
-
     fn move_selection(self: &Rc<Self>, delta: isize) {
         if self.mode.get() == ViewMode::Emoji {
             self.move_emoji(delta * 8);
@@ -1123,6 +1326,9 @@ impl ClipVApp {
         let next = (cur as isize + delta).clamp(0, len as isize - 1) as usize;
         if next != cur {
             self.selected_idx.set(next);
+            if next + 2 >= self.rendered_count.get() && self.rendered_count.get() < len {
+                self.render_next_batch();
+            }
             let children = self.chrome.list_box.observe_children();
             if let Some(old_w) = children.item(cur as u32).and_then(|o| o.downcast::<gtk::Widget>().ok()) {
                 old_w.remove_css_class("selected");
@@ -1146,13 +1352,32 @@ impl ClipVApp {
         };
         let _ = c.call(&Request::Touch { id });
         let auto_paste = self.settings.borrow().auto_paste;
-        self.hide();
 
         if let Some(img_path) = image_file {
+            self.hide();
             self.shell.paste_item(&item.mime, &img_path, true, auto_paste);
+        } else if !force_plain {
+            if let Some(html) = item.html.as_deref() {
+                let html_prov = gdk::ContentProvider::for_bytes("text/html", &glib::Bytes::from(html.as_bytes()));
+                let text_prov = gdk::ContentProvider::for_bytes(
+                    "text/plain;charset=utf-8",
+                    &glib::Bytes::from(item.text.as_bytes()),
+                );
+                let _ = self
+                    .win
+                    .clipboard()
+                    .set_content(Some(&gdk::ContentProvider::new_union(&[html_prov, text_prov])));
+                self.hide();
+                if !self.shell.refocus_and_paste(auto_paste) {
+                    self.shell.paste_item("text/plain", &item.text, false, auto_paste);
+                }
+                return;
+            }
+            self.hide();
+            self.shell.paste_item(item.mime.as_str(), &item.text, false, auto_paste);
         } else {
-            let mime = if force_plain { "text/plain" } else { item.mime.as_str() };
-            self.shell.paste_item(mime, &item.text, false, auto_paste);
+            self.hide();
+            self.shell.paste_item("text/plain", &item.text, false, auto_paste);
         }
     }
 
@@ -1441,8 +1666,11 @@ fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
     confirm_bar.append(&confirm_no);
     panel.append(&confirm_bar);
 
-    let body_stack = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let body_stack = gtk::Stack::new();
     body_stack.set_vexpand(true);
+    body_stack.set_hhomogeneous(false);
+    body_stack.set_vhomogeneous(false);
+    body_stack.set_transition_duration(150);
 
     let list_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let scroller = gtk::ScrolledWindow::builder()
@@ -1451,7 +1679,8 @@ fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .build();
     scroller.set_child(Some(&list_box));
-    body_stack.append(&scroller);
+    body_stack.add_named(&scroller, Some("list"));
+    body_stack.set_visible_child_name("list");
     panel.append(&body_stack);
 
     let toast_lbl = gtk::Label::new(None);
@@ -1612,13 +1841,11 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
     chrome.panel.set_margin_start(32);
     chrome.panel.set_margin_end(32);
 
+    chrome.body_stack.set_transition_duration(0);
     if settings_mode {
         chrome.search_entry.set_visible(false);
         chrome.filter_scroll.set_visible(false);
         chrome.footer.set_visible(false);
-        while let Some(ch) = chrome.body_stack.first_child() {
-            chrome.body_stack.remove(&ch);
-        }
         let view = settings_win::build_settings_view(
             settings.clone(),
             settings_win::SettingsCallbacks {
@@ -1629,7 +1856,8 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
                 on_toast: Rc::new(|_| {}),
             },
         );
-        chrome.body_stack.append(&view);
+        chrome.body_stack.add_named(&view, Some("subview"));
+        chrome.body_stack.set_visible_child_name("subview");
     } else if emoji_mode {
         chrome.clip_mode_btn.remove_css_class("active");
         chrome.emoji_mode_btn.add_css_class("active");

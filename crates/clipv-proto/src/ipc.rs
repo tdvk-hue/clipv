@@ -71,6 +71,7 @@ pub enum Request {
     },
     ClearUnpinned,
     WipeAll,
+    Subscribe,
 }
 
 fn default_limit() -> usize {
@@ -98,9 +99,30 @@ pub enum Reply {
         #[serde(default)]
         image_file: Option<String>,
     },
+    Changed {
+        version: u64,
+    },
     Error {
         message: String,
     },
+}
+
+pub struct Subscription {
+    reader: BufReader<UnixStream>,
+}
+
+impl Subscription {
+    pub fn next_version(&mut self) -> io::Result<Option<u64>> {
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        match serde_json::from_str::<Reply>(line.trim()).map_err(io::Error::other)? {
+            Reply::Changed { version } => Ok(Some(version)),
+            _ => Ok(Some(0)),
+        }
+    }
 }
 
 pub struct Client {
@@ -113,6 +135,19 @@ impl Client {
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(Self { stream })
+    }
+
+    pub fn subscribe() -> io::Result<Subscription> {
+        let mut stream = UnixStream::connect(socket_path())?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_read_timeout(None)?;
+        let mut line = serde_json::to_string(&Request::Subscribe).map_err(io::Error::other)?;
+        line.push('\n');
+        stream.write_all(line.as_bytes())?;
+        stream.flush()?;
+        Ok(Subscription {
+            reader: BufReader::new(stream),
+        })
     }
 
     pub fn call(&mut self, req: &Request) -> io::Result<Reply> {

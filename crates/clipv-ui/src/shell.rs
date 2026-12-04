@@ -127,6 +127,25 @@ impl ShellBridge {
         // Fallback when GNOME extension is not yet reloaded in the current session.
         fallback_wl_copy(mime, content_or_path, is_file_path);
     }
+
+    pub fn refocus_and_paste(&self, auto_paste: bool) -> bool {
+        let Some(bus) = &self.bus else {
+            return false;
+        };
+        let args = (auto_paste,).to_variant();
+        bus.call_sync(
+            Some(BUS),
+            PATH,
+            BUS,
+            "RefocusAndPaste",
+            Some(&args),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            600,
+            gio::Cancellable::NONE,
+        )
+        .is_ok()
+    }
 }
 
 fn fallback_wl_copy(mime: &str, content_or_path: &str, is_file_path: bool) {

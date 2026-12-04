@@ -7,7 +7,7 @@ pub const PANEL_H: i32 = 626;
 pub const PANEL_RADIUS: f64 = 20.0;
 
 pub const BASE_CSS: &str = r#"
-window.clipv-popup, window.clipv-popup > * {
+window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not(.clipv-panel) {
   background: transparent;
 }
 

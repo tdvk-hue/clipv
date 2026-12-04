@@ -142,7 +142,7 @@ struct PanelChrome {
 
 struct ClipVApp {
     win: gtk::ApplicationWindow,
-    fixed: gtk::Fixed,
+    overlay: gtk::Overlay,
     chrome: PanelChrome,
     dyn_css: gtk::CssProvider,
     shell: ShellBridge,
@@ -156,7 +156,7 @@ struct ClipVApp {
     mode: Cell<ViewMode>,
     shown: Cell<bool>,
     was_active: Cell<bool>,
-    panel_pos: Cell<(f64, f64)>,
+    panel_pos: Rc<Cell<(f64, f64)>>,
     dragging: Cell<bool>,
     drag_origin: Cell<(f64, f64)>,
     just_dragged: Cell<bool>,
@@ -183,15 +183,41 @@ impl ClipVApp {
         win.set_hide_on_close(true);
         apply_theme_classes(&win, is_dark);
 
-        let fixed = gtk::Fixed::new();
-        fixed.set_hexpand(true);
-        fixed.set_vexpand(true);
-        fixed.set_halign(gtk::Align::Fill);
-        fixed.set_valign(gtk::Align::Fill);
+        let panel_pos = Rc::new(Cell::new((100.0_f64, 100.0_f64)));
+        let overlay = gtk::Overlay::new();
+        overlay.set_hexpand(true);
+        overlay.set_vexpand(true);
+        overlay.set_halign(gtk::Align::Fill);
+        overlay.set_valign(gtk::Align::Fill);
+        let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        backdrop.set_hexpand(true);
+        backdrop.set_vexpand(true);
+        overlay.set_child(Some(&backdrop));
+
         let chrome = build_panel_chrome(&initial_settings);
         chrome.panel.set_size_request(PANEL_W, PANEL_H);
-        fixed.put(&chrome.panel, 100.0, 100.0);
-        win.set_child(Some(&fixed));
+        chrome.panel.set_halign(gtk::Align::Start);
+        chrome.panel.set_valign(gtk::Align::Start);
+        overlay.add_overlay(&chrome.panel);
+
+        {
+            let pos_ref = Rc::clone(&panel_pos);
+            let panel_ref: gtk::Widget = chrome.panel.clone().upcast();
+            overlay.connect_get_child_position(move |ov, widget| {
+                if widget == &panel_ref {
+                    let (px, py) = pos_ref.get();
+                    let w = ov.width();
+                    let h = ov.height();
+                    let max_x = if w > PANEL_W + 16 { (w - PANEL_W - 8) as f64 } else { px.max(8.0) };
+                    let max_y = if h > PANEL_H + 16 { (h - PANEL_H - 8) as f64 } else { py.max(8.0) };
+                    let cx = px.clamp(8.0, max_x).round() as i32;
+                    let cy = py.clamp(8.0, max_y).round() as i32;
+                    return Some(gdk::Rectangle::new(cx, cy, PANEL_W, PANEL_H));
+                }
+                None
+            });
+        }
+        win.set_child(Some(&overlay));
 
         let shell = ShellBridge::new(app);
         let glass = GlassTracker::new(shell.clone(), &win, &chrome.panel, PANEL_RADIUS);
@@ -202,7 +228,7 @@ impl ClipVApp {
 
         let me = Rc::new(Self {
             win: win.clone(),
-            fixed,
+            overlay,
             chrome,
             dyn_css,
             shell,
@@ -216,7 +242,7 @@ impl ClipVApp {
             mode: Cell::new(ViewMode::Clipboard),
             shown: Cell::new(false),
             was_active: Cell::new(false),
-            panel_pos: Cell::new((100.0, 100.0)),
+            panel_pos,
             dragging: Cell::new(false),
             drag_origin: Cell::new((100.0, 100.0)),
             just_dragged: Cell::new(false),
@@ -649,7 +675,7 @@ impl ClipVApp {
 
     fn move_panel(&self, x: f64, y: f64) {
         self.panel_pos.set((x, y));
-        self.fixed.move_(&self.chrome.panel, x, y);
+        self.overlay.queue_allocate();
         if self.settings.borrow().glass_enabled && self.shown.get() {
             self.glass.refresh();
         }
@@ -723,17 +749,24 @@ impl ClipVApp {
             raw_anchor.filter(|a| is_valid_anchor(*a))
         };
 
-        let (ww, wh) = self.canvas_size();
+        let win_w = self.win.width();
+        let win_h = self.win.height();
+        let has_win_size = win_w > PANEL_W && win_h > PANEL_H;
         if let Some(anchor) = usable_anchor {
-            let scaled = scale_anchor_to_window(anchor, anchor.mon_w.min(ww), anchor.mon_h.min(wh));
+            let (target_w, target_h) = if has_win_size {
+                (win_w, win_h)
+            } else {
+                (anchor.mon_w.max(PANEL_W + MARGIN * 2), anchor.mon_h.max(PANEL_H + MARGIN * 2))
+            };
+            let scaled = scale_anchor_to_window(anchor, target_w, target_h);
             let (px, py) = compute_popup_pos(scaled, mode, PANEL_W, PANEL_H, MARGIN);
             if std::env::var_os("CLIPV_DEBUG").is_some() {
                 eprintln!(
-                    "clipv-ui: show anchor={anchor:?} win=({ww}x{wh}) -> pos=({px},{py})"
+                    "clipv-ui: show anchor={anchor:?} target=({target_w}x{target_h}) -> pos=({px},{py})"
                 );
             }
             self.panel_pos.set((px as f64, py as f64));
-            self.fixed.move_(&self.chrome.panel, px as f64, py as f64);
+            self.overlay.queue_allocate();
             self.chrome.panel.set_opacity(1.0);
             self.pending_pointer_snap.set(false);
 
@@ -753,8 +786,12 @@ impl ClipVApp {
                 if !me.shown.get() || me.dragging.get() || me.pending_pointer_snap.get() {
                     return;
                 }
-                let (real_w, real_h) = me.canvas_size();
-                let adj = scale_anchor_to_window(anchor, real_w, real_h);
+                let rw = me.win.width();
+                let rh = me.win.height();
+                if rw <= PANEL_W || rh <= PANEL_H {
+                    return;
+                }
+                let adj = scale_anchor_to_window(anchor, rw, rh);
                 let (nx, ny) = compute_popup_pos(adj, mode, PANEL_W, PANEL_H, MARGIN);
                 let (cur_x, cur_y) = me.panel_pos.get();
                 if (cur_x - nx as f64).abs() > 1.0 || (cur_y - ny as f64).abs() > 1.0 {
@@ -764,6 +801,7 @@ impl ClipVApp {
                 }
             });
         } else {
+            let (ww, wh) = self.canvas_size();
             let cx = ((ww - PANEL_W) / 2).max(MARGIN);
             let cy = ((wh - PANEL_H) / 2).max(MARGIN);
             if std::env::var_os("CLIPV_DEBUG").is_some() {
@@ -772,7 +810,7 @@ impl ClipVApp {
                 );
             }
             self.panel_pos.set((cx as f64, cy as f64));
-            self.fixed.move_(&self.chrome.panel, cx as f64, cy as f64);
+            self.overlay.queue_allocate();
             self.chrome.panel.set_opacity(0.0);
             self.pending_pointer_snap.set(true);
 
@@ -788,7 +826,7 @@ impl ClipVApp {
             self.chrome.search_entry.grab_focus();
 
             let me = Rc::clone(self);
-            let id = glib::timeout_add_local_once(Duration::from_millis(70), move || {
+            let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
                 *me.motion_fallback_timer.borrow_mut() = None;
                 if me.shown.get() && me.pending_pointer_snap.get() {
                     me.pending_pointer_snap.set(false);

@@ -78,26 +78,26 @@ pub fn compute_popup_pos(
         } else {
             local_x - panel_w - gap
         };
-        let y = if local_y + gap + panel_h + margin <= mon_h {
-            local_y + gap
-        } else if local_y - panel_h - gap >= margin {
-            local_y - panel_h - gap
-        } else {
-            local_y + gap
-        };
+        // Align top of card near cursor eye-level and clamp smoothly; never jump 640px above cursor.
+        let y = local_y - 24;
         (x, y)
     } else {
-        // Caret: open 10px below the typed line; if near bottom, flip 28px above.
-        let x = local_x;
+        // Caret: prefer just below typed line, then cleanly above, then beside if mid-screen.
         let below_y = local_y + 10;
-        let y = if below_y + panel_h + margin <= mon_h {
-            below_y
-        } else if local_y - panel_h - 28 >= margin {
-            local_y - panel_h - 28
+        let above_y = local_y - panel_h - 28;
+        if below_y + panel_h + margin <= mon_h {
+            (local_x, below_y)
+        } else if above_y >= margin {
+            (local_x, above_y)
         } else {
-            below_y
-        };
-        (x, y)
+            let side_gap = 20;
+            let x = if local_x + side_gap + panel_w + margin <= mon_w {
+                local_x + side_gap
+            } else {
+                local_x - panel_w - side_gap
+            };
+            (x, local_y - panel_h / 3)
+        }
     };
 
     (x.clamp(margin, max_x), y.clamp(margin, max_y))
@@ -123,30 +123,48 @@ mod tests {
     #[test]
     fn clamps_all_four_edges_and_multi_monitor() {
         let (pw, ph, m) = (448, 626, 14);
-        // Pointer normal: opens 14px beside cursor
+        // Pointer normal: opens 14px beside cursor at eye-level (local_y - 24)
         assert_eq!(
             compute_popup_pos(anchor(100, 100, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (114, 114)
+            (114, 76)
         );
         // Pointer near right edge: flips left of cursor
         assert_eq!(
             compute_popup_pos(anchor(1850, 100, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (1850 - 448 - 14, 114)
+            (1850 - 448 - 14, 76)
         );
-        // Pointer near bottom edge: flips above cursor
+        // Pointer near bottom edge: clamps smoothly to bottom margin (no 640px upward jump)
         assert_eq!(
             compute_popup_pos(anchor(500, 1000, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (514, 1000 - 626 - 14)
+            (514, 1080 - 626 - 14)
+        );
+        // Pointer near lower-middle on 1662-tall work area: stays eye-level (local_y - 24 = 994)
+        // or clamps smoothly at max_y = 1022 without jumping 640px upward
+        let mut tall = anchor(500, 1050, 0, 32, AnchorSource::Pointer);
+        tall.mon_w = 3072;
+        tall.mon_h = 1662;
+        assert_eq!(compute_popup_pos(tall, AnchorMode::Smart, pw, ph, m), (514, 994));
+        tall.y = 1090;
+        assert_eq!(
+            compute_popup_pos(tall, AnchorMode::Smart, pw, ph, m),
+            (514, 1662 - 626 - 14)
         );
         // Caret near bottom: flips 28px above caret line
         assert_eq!(
             compute_popup_pos(anchor(500, 1000, 0, 0, AnchorSource::Caret), AnchorMode::Smart, pw, ph, m),
             (500, 1000 - 626 - 28)
         );
+        // Caret in vertical middle of 900px-tall screen: places beside caret rather than covering line
+        let mut short = anchor(300, 450, 0, 0, AnchorSource::Caret);
+        short.mon_h = 900;
+        assert_eq!(
+            compute_popup_pos(short, AnchorMode::Smart, pw, ph, m),
+            (320, 450 - 626 / 3)
+        );
         // Second monitor offset (mon_x = 1920)
         assert_eq!(
             compute_popup_pos(anchor(2020, 100, 1920, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (114, 114)
+            (114, 76)
         );
         // Center mode
         assert_eq!(

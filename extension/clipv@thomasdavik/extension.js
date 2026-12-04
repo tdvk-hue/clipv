@@ -6,6 +6,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as IBusManager from 'resource:///org/gnome/shell/misc/ibusManager.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {Glass} from './glass.js';
@@ -57,6 +58,8 @@ export default class ClipVBridge extends Extension {
         this._lastFocusWin = null;
         this._lastCaret = null;
         this._lastCaretUs = 0;
+        this._caretWin = null;
+        this._textInputActive = false;
         this._suppressUntilUs = 0;
         this._pasteTimerId = 0;
         this._prewarmId = 0;
@@ -89,19 +92,61 @@ export default class ClipVBridge extends Extension {
             },
         );
 
-        // Track UI popup window to hide from taskbar/Alt+Tab and attach glass.
-        global.display.connectObject('window-created', (_d, win) => this._trackWindow(win), this);
+        // Track UI popup window to hide from taskbar/Alt+Tab and attach glass,
+        // and clear stale caret coordinates whenever focus switches windows.
+        global.display.connectObject(
+            'window-created', (_d, win) => this._trackWindow(win),
+            'notify::focus-window', () => {
+                const w = global.display.focus_window;
+                const id = w?.get_gtk_application_id?.() ?? w?.get_wm_class?.() ?? '';
+                if (w && id !== UI_APP_ID) {
+                    this._lastFocusWin = w;
+                    if (this._caretWin !== w) {
+                        this._lastCaret = null;
+                        this._caretWin = null;
+                        this._textInputActive = false;
+                    }
+                }
+            },
+            this,
+        );
         global.get_window_actors().forEach(a => this._trackWindow(a.meta_window));
 
-        // Track text caret position via Clutter.InputMethod's 'cursor-location-changed'
-        // signal (emits Graphene.Rect, so read via get_x()/origin.x rather than .x).
+        // Dual GNOME 51 caret tracker: Wayland text-input (Main.inputMethod) +
+        // XWayland / IBus fallback (IBusManager.getIBusManager()).
         Main.inputMethod.connectObject('cursor-location-changed', (_im, rect) => {
             const r = this._extractRect(rect);
             if (r) {
                 this._lastCaret = r;
                 this._lastCaretUs = GLib.get_monotonic_time();
+                this._caretWin = global.display.focus_window;
+                this._textInputActive = true;
             }
         }, this);
+
+        this._ibusManager = IBusManager.getIBusManager();
+        this._ibusManager.connectObject(
+            'set-cursor-location', (_mgr, rect) => {
+                if (Main.inputMethod.currentFocus)
+                    return;
+                const r = this._extractRect(rect);
+                if (r) {
+                    this._lastCaret = r;
+                    this._lastCaretUs = GLib.get_monotonic_time();
+                    this._caretWin = global.display.focus_window;
+                    this._textInputActive = true;
+                }
+            },
+            'focus-in', () => {
+                this._textInputActive = true;
+            },
+            'focus-out', () => {
+                this._textInputActive = false;
+                this._lastCaret = null;
+                this._caretWin = null;
+            },
+            this,
+        );
 
         // Event-driven Wayland clipboard capture.
         const selection = global.display.get_selection();
@@ -142,6 +187,8 @@ export default class ClipVBridge extends Extension {
             this._pasteTimerId = 0;
         }
         Main.inputMethod.disconnectObject(this);
+        this._ibusManager?.disconnectObject(this);
+        this._ibusManager = null;
         global.display.get_selection().disconnectObject(this);
         global.display.disconnectObject(this);
         global.get_window_actors().forEach(a => a.meta_window.disconnectObject(this));
@@ -288,14 +335,19 @@ export default class ClipVBridge extends Extension {
     }
 
     _resolveCaret(focusWin) {
+        const hasActiveInput = Boolean(Main.inputMethod.currentFocus) || this._textInputActive;
+        if (!hasActiveInput)
+            return null;
+
         const nowUs = GLib.get_monotonic_time();
         let rect = null;
-        if (this._lastCaret && (nowUs - this._lastCaretUs) < CARET_STALE_US) {
+        if (this._lastCaret && (nowUs - this._lastCaretUs) < CARET_STALE_US &&
+            (!this._caretWin || !focusWin || this._caretWin === focusWin)) {
             rect = this._lastCaret;
         } else if (Main.inputMethod.currentFocus && Main.inputMethod._cursorRect) {
             rect = this._extractRect(Main.inputMethod._cursorRect);
         } else {
-            rect = this._extractRect(Main.ibusManager?._candidatePopup?._dummyCursor);
+            rect = this._extractRect(this._ibusManager?._candidatePopup?._dummyCursor);
         }
 
         if (!rect)
@@ -306,7 +358,7 @@ export default class ClipVBridge extends Extension {
 
         if (focusWin && (focusWin.get_gtk_application_id?.() ?? focusWin.get_wm_class() ?? '') !== UI_APP_ID) {
             const frame = focusWin.get_frame_rect();
-            const pad = 32;
+            const pad = 24;
             if (x < frame.x - pad || x > frame.x + frame.width + pad ||
                 y < frame.y - pad || y > frame.y + frame.height + pad)
                 return null;

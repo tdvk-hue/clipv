@@ -20,8 +20,32 @@ window.clipv-popup, window.clipv-popup > * {
 
 .clipv-panel {
   border-radius: 20px;
-  padding: 13px 13px 10px;
+  padding: 8px 13px 10px;
   transition: background-color 140ms ease-out;
+}
+
+.drag-bar {
+  padding: 2px 0 4px;
+}
+.dark-theme .drag-grip {
+  min-width: 40px;
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.22);
+  transition: background-color 120ms ease-out;
+}
+.dark-theme .drag-bar:hover .drag-grip {
+  background-color: rgba(255, 255, 255, 0.42);
+}
+.light-theme .drag-grip {
+  min-width: 40px;
+  min-height: 4px;
+  border-radius: 999px;
+  background-color: rgba(15, 23, 42, 0.18);
+  transition: background-color 120ms ease-out;
+}
+.light-theme .drag-bar:hover .drag-grip {
+  background-color: rgba(15, 23, 42, 0.36);
 }
 
 /* ==================== DARK THEME ==================== */

@@ -1,9 +1,34 @@
 use crate::types::{AnchorMode, AnchorPos, AnchorSource};
 
-/// Computes `(x, y)` coordinates *relative to the active monitor's top-left*
-/// so the floating panel stays cleanly inside `[margin, mon_w - panel_w - margin]`.
-/// When anchored to a caret or pointer, prefers opening 10px below; flips above
-/// if the bottom edge would overflow.
+/// Scales `anchor` into the actual GTK4 window `(win_w, win_h)` when the
+/// shell work-area dimensions differ (e.g., fractional scale difference).
+pub fn scale_anchor_to_window(anchor: AnchorPos, win_w: i32, win_h: i32) -> AnchorPos {
+    if win_w <= 0 || win_h <= 0 || anchor.mon_w <= 0 || anchor.mon_h <= 0 {
+        return anchor;
+    }
+    let sx = win_w as f64 / anchor.mon_w as f64;
+    let sy = win_h as f64 / anchor.mon_h as f64;
+    if (sx - 1.0).abs() < 0.02 && (sy - 1.0).abs() < 0.02 {
+        return AnchorPos {
+            mon_w: win_w,
+            mon_h: win_h,
+            ..anchor
+        };
+    }
+    AnchorPos {
+        x: anchor.mon_x + ((anchor.x - anchor.mon_x) as f64 * sx).round() as i32,
+        y: anchor.mon_y + ((anchor.y - anchor.mon_y) as f64 * sy).round() as i32,
+        mon_x: anchor.mon_x,
+        mon_y: anchor.mon_y,
+        mon_w: win_w,
+        mon_h: win_h,
+        source: anchor.source,
+    }
+}
+
+/// Computes `(x, y)` coordinates *relative to the active work area's top-left*
+/// so the floating panel opens right beside the cursor or caret while staying
+/// strictly inside `[margin, mon_w - panel_w - margin]`.
 pub fn compute_popup_pos(
     anchor: AnchorPos,
     mode: AnchorMode,
@@ -24,19 +49,34 @@ pub fn compute_popup_pos(
 
     let local_x = anchor.x - anchor.mon_x;
     let local_y = anchor.y - anchor.mon_y;
-    let gap = 10;
 
-    let x = local_x.clamp(margin, max_x);
-    let below_y = local_y + gap;
-    let y = if below_y + panel_h + margin <= mon_h {
-        below_y
-    } else {
-        let above_y = local_y - panel_h - gap;
-        if above_y >= margin {
-            above_y
+    let (x, y) = if anchor.source == AnchorSource::Pointer && mode != AnchorMode::Center {
+        let gap = 14;
+        let x = if local_x + gap + panel_w + margin <= mon_w {
+            local_x + gap
         } else {
-            below_y.clamp(margin, max_y)
-        }
+            local_x - panel_w - gap
+        };
+        let y = if local_y + gap + panel_h + margin <= mon_h {
+            local_y + gap
+        } else if local_y - panel_h - gap >= margin {
+            local_y - panel_h - gap
+        } else {
+            local_y + gap
+        };
+        (x, y)
+    } else {
+        // Caret: open 10px below the typed line; if near bottom, flip 28px above.
+        let x = local_x;
+        let below_y = local_y + 10;
+        let y = if below_y + panel_h + margin <= mon_h {
+            below_y
+        } else if local_y - panel_h - 28 >= margin {
+            local_y - panel_h - 28
+        } else {
+            below_y
+        };
+        (x, y)
     };
 
     (x.clamp(margin, max_x), y.clamp(margin, max_y))
@@ -44,10 +84,10 @@ pub fn compute_popup_pos(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_popup_pos;
+    use super::{compute_popup_pos, scale_anchor_to_window};
     use crate::types::{AnchorMode, AnchorPos, AnchorSource};
 
-    fn anchor(x: i32, y: i32, mon_x: i32, mon_y: i32) -> AnchorPos {
+    fn anchor(x: i32, y: i32, mon_x: i32, mon_y: i32, source: AnchorSource) -> AnchorPos {
         AnchorPos {
             x,
             y,
@@ -55,27 +95,60 @@ mod tests {
             mon_y,
             mon_w: 1920,
             mon_h: 1080,
-            source: AnchorSource::Pointer,
+            source,
         }
     }
 
     #[test]
     fn clamps_all_four_edges_and_multi_monitor() {
-        let (pw, ph, m) = (428, 548, 14);
-        // Top-left normal
-        assert_eq!(compute_popup_pos(anchor(100, 100, 0, 0), AnchorMode::Smart, pw, ph, m), (100, 110));
-        // Near left edge
-        assert_eq!(compute_popup_pos(anchor(2, 100, 0, 0), AnchorMode::Smart, pw, ph, m), (14, 110));
-        // Near right edge
-        assert_eq!(compute_popup_pos(anchor(1900, 100, 0, 0), AnchorMode::Smart, pw, ph, m), (1920 - 428 - 14, 110));
-        // Near bottom edge -> flips above
-        assert_eq!(compute_popup_pos(anchor(500, 1000, 0, 0), AnchorMode::Smart, pw, ph, m), (500, 1000 - 548 - 10));
-        // Second monitor offset (e.g. mon_x = 1920)
-        assert_eq!(compute_popup_pos(anchor(2020, 100, 1920, 0), AnchorMode::Smart, pw, ph, m), (100, 110));
+        let (pw, ph, m) = (448, 626, 14);
+        // Pointer normal: opens 14px beside cursor
+        assert_eq!(
+            compute_popup_pos(anchor(100, 100, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
+            (114, 114)
+        );
+        // Pointer near right edge: flips left of cursor
+        assert_eq!(
+            compute_popup_pos(anchor(1850, 100, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
+            (1850 - 448 - 14, 114)
+        );
+        // Pointer near bottom edge: flips above cursor
+        assert_eq!(
+            compute_popup_pos(anchor(500, 1000, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
+            (514, 1000 - 626 - 14)
+        );
+        // Caret near bottom: flips 28px above caret line
+        assert_eq!(
+            compute_popup_pos(anchor(500, 1000, 0, 0, AnchorSource::Caret), AnchorMode::Smart, pw, ph, m),
+            (500, 1000 - 626 - 28)
+        );
+        // Second monitor offset (mon_x = 1920)
+        assert_eq!(
+            compute_popup_pos(anchor(2020, 100, 1920, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
+            (114, 114)
+        );
         // Center mode
         assert_eq!(
-            compute_popup_pos(anchor(50, 50, 0, 0), AnchorMode::Center, pw, ph, m),
-            ((1920 - 428) / 2, (1080 - 548) / 2)
+            compute_popup_pos(anchor(50, 50, 0, 0, AnchorSource::Pointer), AnchorMode::Center, pw, ph, m),
+            ((1920 - 448) / 2, (1080 - 626) / 2)
         );
+    }
+
+    #[test]
+    fn scales_anchor_when_window_size_differs() {
+        let a = AnchorPos {
+            x: 1920,
+            y: 1080,
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: 3840,
+            mon_h: 2160,
+            source: AnchorSource::Pointer,
+        };
+        let s = scale_anchor_to_window(a, 3072, 1728);
+        assert_eq!(s.x, 1536);
+        assert_eq!(s.y, 864);
+        assert_eq!(s.mon_w, 3072);
+        assert_eq!(s.mon_h, 1728);
     }
 }

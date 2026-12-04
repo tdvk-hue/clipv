@@ -93,13 +93,24 @@ export default class ClipVBridge extends Extension {
         global.display.connectObject('window-created', (_d, win) => this._trackWindow(win), this);
         global.get_window_actors().forEach(a => this._trackWindow(a.meta_window));
 
-        // Track text caret position via Wayland text-input / IBus.
-        Main.inputMethod.connectObject('cursor-location-changed', (_im, rect) => {
-            if (rect && (rect.x !== 0 || rect.y !== 0)) {
-                this._lastCaret = {x: Math.round(rect.x), y: Math.round(rect.y + rect.height)};
-                this._lastCaretUs = GLib.get_monotonic_time();
+        // Track text caret position via GNOME 51 InputMethod vfunc_set_cursor_location
+        // (Main.inputMethod does not emit a 'cursor-location-changed' signal in GNOME 51).
+        this._origSetCursorLocation = Main.inputMethod.vfunc_set_cursor_location;
+        const ext = this;
+        Main.inputMethod.vfunc_set_cursor_location = function (rect) {
+            if (rect) {
+                const rx = rect.get_x();
+                const ry = rect.get_y();
+                const rw = rect.get_width();
+                const rh = rect.get_height();
+                if (Number.isFinite(rx) && Number.isFinite(ry) && (rx > 0 || ry > 0)) {
+                    ext._lastCaret = {x: rx, y: ry, w: rw, h: rh};
+                    ext._lastCaretUs = GLib.get_monotonic_time();
+                }
             }
-        }, this);
+            if (ext._origSetCursorLocation)
+                return ext._origSetCursorLocation.call(this, rect);
+        };
 
         // Event-driven Wayland clipboard capture.
         const selection = global.display.get_selection();
@@ -139,7 +150,10 @@ export default class ClipVBridge extends Extension {
             GLib.source_remove(this._pasteTimerId);
             this._pasteTimerId = 0;
         }
-        Main.inputMethod.disconnectObject(this);
+        if (this._origSetCursorLocation) {
+            Main.inputMethod.vfunc_set_cursor_location = this._origSetCursorLocation;
+            this._origSetCursorLocation = null;
+        }
         global.display.get_selection().disconnectObject(this);
         global.display.disconnectObject(this);
         global.get_window_actors().forEach(a => a.meta_window.disconnectObject(this));
@@ -271,15 +285,47 @@ export default class ClipVBridge extends Extension {
         return false;
     }
 
+    _resolveCaret(focusWin) {
+        const nowUs = GLib.get_monotonic_time();
+        let rect = null;
+        if (this._lastCaret && (nowUs - this._lastCaretUs) < CARET_STALE_US) {
+            rect = this._lastCaret;
+        } else if (Main.inputMethod.currentFocus && Main.inputMethod._cursorRect) {
+            const cr = Main.inputMethod._cursorRect;
+            rect = {x: cr.x, y: cr.y, w: cr.width, h: cr.height};
+        } else {
+            const dc = Main.ibusManager?._candidatePopup?._dummyCursor;
+            if (dc && (dc.x > 0 || dc.y > 0))
+                rect = {x: dc.x, y: dc.y, w: dc.width, h: dc.height};
+        }
+
+        if (!rect)
+            return null;
+        const {x, y, h} = rect;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || (x <= 0 && y <= 0))
+            return null;
+
+        if (focusWin && (focusWin.get_gtk_application_id?.() ?? focusWin.get_wm_class() ?? '') !== UI_APP_ID) {
+            const frame = focusWin.get_frame_rect();
+            const pad = 32;
+            if (x < frame.x - pad || x > frame.x + frame.width + pad ||
+                y < frame.y - pad || y > frame.y + frame.height + pad)
+                return null;
+        }
+
+        return {x: Math.round(x), y: Math.round(y + Math.max(h || 0, 18))};
+    }
+
     async GetAnchorAsync(_params, invocation) {
         if (!await this._ensureAllowed(invocation))
             return;
 
-        const nowUs = GLib.get_monotonic_time();
+        const focusWin = this._lastFocusWin ?? global.display.focus_window;
+        const caret = this._resolveCaret(focusWin);
         let x, y, source;
-        if (this._lastCaret && (nowUs - this._lastCaretUs) < CARET_STALE_US) {
-            x = this._lastCaret.x;
-            y = this._lastCaret.y;
+        if (caret) {
+            x = caret.x;
+            y = caret.y;
             source = 'caret';
         } else {
             const [px, py] = global.get_pointer();
@@ -298,7 +344,7 @@ export default class ClipVBridge extends Extension {
             }
         }
         const work = Main.layoutManager.getWorkAreaForMonitor(monIdx);
-        const scale = Math.round(global.display.get_monitor_scale(monIdx));
+        const scale = Math.round(global.display.get_monitor_scale(monIdx) * 100);
 
         invocation.return_value(new GLib.Variant('(iiiiiiis)', [
             x, y, work.x, work.y, work.width, work.height, scale, source,

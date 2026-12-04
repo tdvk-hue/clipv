@@ -21,22 +21,42 @@ impl ShellBridge {
     }
 
     pub fn get_anchor(&self) -> Option<AnchorPos> {
-        let bus = self.bus.as_ref()?;
-        let reply = bus
-            .call_sync(
-                Some(BUS),
-                PATH,
-                BUS,
-                "GetAnchor",
-                None,
-                Some(glib::VariantTy::new("(iiiiiiis)").unwrap()),
-                gio::DBusCallFlags::NO_AUTO_START,
-                300,
-                gio::Cancellable::NONE,
-            )
-            .ok()?;
-        let (x, y, mon_x, mon_y, mon_w, mon_h, _scale, src): (i32, i32, i32, i32, i32, i32, i32, String) =
-            reply.get()?;
+        let Some(bus) = self.bus.as_ref() else {
+            if std::env::var_os("CLIPV_DEBUG").is_some() {
+                eprintln!("clipv-ui: get_anchor: no dbus connection");
+            }
+            return None;
+        };
+        let reply = match bus.call_sync(
+            Some(BUS),
+            PATH,
+            BUS,
+            "GetAnchor",
+            None,
+            Some(glib::VariantTy::new("(iiiiiiis)").unwrap()),
+            gio::DBusCallFlags::NO_AUTO_START,
+            800,
+            gio::Cancellable::NONE,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                if std::env::var_os("CLIPV_DEBUG").is_some() {
+                    eprintln!("clipv-ui: GetAnchor D-Bus failed: {e}");
+                }
+                return None;
+            }
+        };
+        let Some((x, y, mon_x, mon_y, mon_w, mon_h, scale, src)) =
+            reply.get::<(i32, i32, i32, i32, i32, i32, i32, String)>()
+        else {
+            if std::env::var_os("CLIPV_DEBUG").is_some() {
+                eprintln!("clipv-ui: GetAnchor tuple decode failed: {reply:?}");
+            }
+            return None;
+        };
+        if std::env::var_os("CLIPV_DEBUG").is_some() {
+            eprintln!("clipv-ui: GetAnchor => x={x} y={y} mon=({mon_x},{mon_y} {mon_w}x{mon_h}) scale={scale} src={src}");
+        }
         let source = match src.as_str() {
             "caret" => AnchorSource::Caret,
             "pointer" => AnchorSource::Pointer,
@@ -217,6 +237,13 @@ impl GlassTracker {
                 }
             });
             *self.painted.borrow_mut() = Some((clock, id));
+        }
+    }
+
+    pub fn refresh(self: &Rc<Self>) {
+        let r = self.current_rects();
+        if !r.is_empty() {
+            self.send(r);
         }
     }
 

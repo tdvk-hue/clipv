@@ -7,7 +7,7 @@ mod shell;
 mod theme;
 
 use cards::{CardCallbacks, build_card, demo_items, sample_preview_texture};
-use clipv_proto::geometry::compute_popup_pos;
+use clipv_proto::geometry::{compute_popup_pos, scale_anchor_to_window};
 use clipv_proto::ipc::{Client, Reply, Request};
 use clipv_proto::{
     AnchorPos, AnchorSource, AppSettings, ClipId, ClipItem, ClipKind, FilterKind, TagColor,
@@ -118,6 +118,8 @@ fn activate_running(app_id: &str) -> bool {
 
 struct PanelChrome {
     panel: gtk::Box,
+    drag_bar: gtk::Box,
+    title_box: gtk::Box,
     clip_mode_btn: gtk::Button,
     emoji_mode_btn: gtk::Button,
     search_entry: gtk::SearchEntry,
@@ -152,6 +154,10 @@ struct ClipVApp {
     mode: Cell<ViewMode>,
     shown: Cell<bool>,
     was_active: Cell<bool>,
+    panel_pos: Cell<(f64, f64)>,
+    dragging: Cell<bool>,
+    drag_origin: Cell<(f64, f64)>,
+    just_dragged: Cell<bool>,
     tex_cache: RefCell<HashMap<String, gdk::Texture>>,
     search_timer: RefCell<Option<glib::SourceId>>,
     toast_timer: RefCell<Option<glib::SourceId>>,
@@ -174,6 +180,10 @@ impl ClipVApp {
         apply_theme_classes(&win, is_dark);
 
         let fixed = gtk::Fixed::new();
+        fixed.set_hexpand(true);
+        fixed.set_vexpand(true);
+        fixed.set_halign(gtk::Align::Fill);
+        fixed.set_valign(gtk::Align::Fill);
         let chrome = build_panel_chrome(&initial_settings);
         chrome.panel.set_size_request(PANEL_W, PANEL_H);
         fixed.put(&chrome.panel, 100.0, 100.0);
@@ -203,6 +213,10 @@ impl ClipVApp {
             mode: Cell::new(ViewMode::Clipboard),
             shown: Cell::new(false),
             was_active: Cell::new(false),
+            panel_pos: Cell::new((100.0, 100.0)),
+            dragging: Cell::new(false),
+            drag_origin: Cell::new((100.0, 100.0)),
+            just_dragged: Cell::new(false),
             tex_cache: RefCell::new(HashMap::new()),
             search_timer: RefCell::new(None),
             toast_timer: RefCell::new(None),
@@ -212,6 +226,11 @@ impl ClipVApp {
         me.wire_events(gnome_settings);
         me.rebuild_filter_pills(&[]);
         WidgetExt::realize(&me.win);
+        if std::env::var_os("CLIPV_DEBUG").is_some() {
+            let (mw, mh) = active_monitor_size(&me.win);
+            let anc = me.shell.get_anchor();
+            eprintln!("clipv-ui: startup probe monitor=({mw}x{mh}) anchor={anc:?}");
+        }
         me
     }
 
@@ -227,6 +246,9 @@ impl ClipVApp {
         {
             let me = Rc::clone(self);
             click.connect_released(move |_, _, x, y| {
+                if me.just_dragged.take() || me.dragging.get() {
+                    return;
+                }
                 if let Some(b) = me.chrome.panel.compute_bounds(&me.win) {
                     let inside = x >= b.x() as f64
                         && x <= (b.x() + b.width()) as f64
@@ -239,6 +261,25 @@ impl ClipVApp {
             });
         }
         self.win.add_controller(click);
+
+        // Smooth drag-to-move on top drag grip & title header
+        attach_drag_handlers(self, &self.chrome.drag_bar);
+        attach_drag_handlers(self, &self.chrome.title_box);
+
+        // Double-click grip bar to recenter cleanly
+        let dbl = gtk::GestureClick::new();
+        {
+            let me = Rc::clone(self);
+            dbl.connect_pressed(move |_, n_press, _, _| {
+                if n_press == 2 {
+                    let (ww, wh) = me.canvas_size();
+                    let cx = ((ww - PANEL_W) / 2).max(MARGIN) as f64;
+                    let cy = ((wh - PANEL_H) / 2).max(MARGIN) as f64;
+                    me.move_panel(cx, cy);
+                }
+            });
+        }
+        self.chrome.drag_bar.add_controller(dbl);
 
         {
             let me = Rc::clone(self);
@@ -532,6 +573,24 @@ impl ClipVApp {
         }
     }
 
+    fn canvas_size(&self) -> (i32, i32) {
+        let w = self.win.width();
+        let h = self.win.height();
+        if w > PANEL_W && h > PANEL_H {
+            (w, h)
+        } else {
+            active_monitor_size(&self.win)
+        }
+    }
+
+    fn move_panel(&self, x: f64, y: f64) {
+        self.panel_pos.set((x, y));
+        self.fixed.move_(&self.chrome.panel, x, y);
+        if self.settings.borrow().glass_enabled && self.shown.get() {
+            self.glass.refresh();
+        }
+    }
+
     fn show(self: &Rc<Self>) {
         if let Ok(mut c) = Client::connect() {
             if let Ok(Reply::Settings(s)) = c.call(&Request::GetSettings) {
@@ -542,6 +601,8 @@ impl ClipVApp {
         self.refresh_theme();
         self.selected_idx.set(0);
         self.emoji_idx.set(0);
+        self.dragging.set(false);
+        self.just_dragged.set(false);
         self.chrome.search_entry.set_text("");
         self.set_mode(ViewMode::Clipboard);
 
@@ -558,7 +619,15 @@ impl ClipVApp {
             source: AnchorSource::Center,
         });
         let mode = self.settings.borrow().anchor_mode;
-        let (px, py) = compute_popup_pos(anchor, mode, PANEL_W, PANEL_H, MARGIN);
+        let (ww, wh) = self.canvas_size();
+        let scaled = scale_anchor_to_window(anchor, anchor.mon_w.min(ww), anchor.mon_h.min(wh));
+        let (px, py) = compute_popup_pos(scaled, mode, PANEL_W, PANEL_H, MARGIN);
+        if std::env::var_os("CLIPV_DEBUG").is_some() {
+            eprintln!(
+                "clipv-ui: show anchor={anchor:?} win=({ww}x{wh}) -> pos=({px},{py})"
+            );
+        }
+        self.panel_pos.set((px as f64, py as f64));
         self.fixed.move_(&self.chrome.panel, px as f64, py as f64);
 
         self.shown.set(true);
@@ -571,6 +640,22 @@ impl ClipVApp {
             self.glass.stop();
         }
         self.chrome.search_entry.grab_focus();
+
+        let me = Rc::clone(self);
+        glib::idle_add_local_once(move || {
+            if !me.shown.get() || me.dragging.get() {
+                return;
+            }
+            let (real_w, real_h) = me.canvas_size();
+            let adj = scale_anchor_to_window(anchor, real_w, real_h);
+            let (nx, ny) = compute_popup_pos(adj, mode, PANEL_W, PANEL_H, MARGIN);
+            let (cur_x, cur_y) = me.panel_pos.get();
+            if (cur_x - nx as f64).abs() > 1.0 || (cur_y - ny as f64).abs() > 1.0 {
+                me.move_panel(nx as f64, ny as f64);
+            } else if me.settings.borrow().glass_enabled {
+                me.glass.refresh();
+            }
+        });
     }
 
     fn hide(&self) {
@@ -960,9 +1045,59 @@ impl ClipVApp {
     }
 }
 
+fn attach_drag_handlers(me: &Rc<ClipVApp>, widget: &impl IsA<gtk::Widget>) {
+    widget.set_cursor(gdk::Cursor::from_name("grab", None).as_ref());
+    let drag = gtk::GestureDrag::new();
+    {
+        let app = Rc::clone(me);
+        let w: gtk::Widget = widget.clone().upcast();
+        drag.connect_drag_begin(move |_, _, _| {
+            app.dragging.set(true);
+            app.drag_origin.set(app.panel_pos.get());
+            w.set_cursor(gdk::Cursor::from_name("grabbing", None).as_ref());
+        });
+    }
+    {
+        let app = Rc::clone(me);
+        drag.connect_drag_update(move |_, dx, dy| {
+            let (ox, oy) = app.drag_origin.get();
+            let (ww, wh) = app.canvas_size();
+            let max_x = (ww - PANEL_W - 8).max(8) as f64;
+            let max_y = (wh - PANEL_H - 8).max(8) as f64;
+            let nx = (ox + dx).clamp(8.0, max_x);
+            let ny = (oy + dy).clamp(8.0, max_y);
+            app.move_panel(nx, ny);
+        });
+    }
+    {
+        let app = Rc::clone(me);
+        let w: gtk::Widget = widget.clone().upcast();
+        drag.connect_drag_end(move |_, dx, dy| {
+            app.dragging.set(false);
+            if dx.abs() > 2.0 || dy.abs() > 2.0 {
+                app.just_dragged.set(true);
+            }
+            w.set_cursor(gdk::Cursor::from_name("grab", None).as_ref());
+        });
+    }
+    widget.add_controller(drag);
+}
+
 fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let panel = gtk::Box::new(gtk::Orientation::Vertical, 7);
     panel.add_css_class("clipv-panel");
+
+    // Top drag handle bar
+    let drag_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    drag_bar.add_css_class("drag-bar");
+    drag_bar.set_halign(gtk::Align::Fill);
+    drag_bar.set_tooltip_text(Some("Drag to move · Double-click to center"));
+    let grip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    grip.add_css_class("drag-grip");
+    grip.set_halign(gtk::Align::Center);
+    grip.set_hexpand(true);
+    drag_bar.append(&grip);
+    panel.append(&drag_bar);
 
     // Header bar
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1096,6 +1231,8 @@ fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
 
     PanelChrome {
         panel,
+        drag_bar,
+        title_box,
         clip_mode_btn,
         emoji_mode_btn,
         search_entry,

@@ -390,7 +390,10 @@ pub fn build_card(
 
             let pill = gtk::Label::new(Some(&dim));
             pill.add_css_class("img-overlay-pill");
-            pill.set_halign(gtk::Align::End);
+            // A caption on a soft shade along the picture's bottom edge
+            // (no box), right-aligned.
+            pill.set_halign(gtk::Align::Fill);
+            pill.set_xalign(1.0);
             pill.set_valign(gtk::Align::End);
             overlay.add_overlay(&pill);
 

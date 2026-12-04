@@ -535,17 +535,19 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
   border: 1px solid rgba(128, 128, 128, 0.22);
 }
 .img-overlay-pill {
-  /* Original badge shape, just more see-through so the picture leads.
-     Inset 3px = picture radius (10) - badge radius (7), so the two corners
-     run parallel (nested-corner rule). */
-  margin: 3px;
-  padding: 2px 7px;
-  border-radius: 7px;
-  background-color: rgba(10, 12, 18, 0.46);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: rgba(248, 250, 252, 0.66);
+  /* Caption on a bottom shade instead of a boxed badge: the shade fades in
+     from nothing, so there is no hard shape sitting on the picture. */
+  margin: 0;
+  padding: 16px 9px 5px;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  background-image: linear-gradient(to bottom, rgba(8, 10, 16, 0.0), rgba(8, 10, 16, 0.30) 45%, rgba(8, 10, 16, 0.62));
+  color: rgba(255, 255, 255, 0.88);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
   font-size: 10.5px;
-  font-weight: 600;
+  font-weight: 500;
+  font-feature-settings: "tnum";
 }
 
 .card-tag-menu {

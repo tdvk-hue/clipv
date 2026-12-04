@@ -138,7 +138,6 @@ struct PanelChrome {
     body_stack: gtk::Stack,
     list_box: gtk::Box,
     scroller: gtk::ScrolledWindow,
-    pause_btn: gtk::Button,
     subtitle_lbl: gtk::Label,
     toast_lbl: gtk::Label,
     footer: gtk::Box,
@@ -207,7 +206,7 @@ impl ClipVApp {
         backdrop.set_vexpand(true);
         overlay.set_child(Some(&backdrop));
 
-        let chrome = build_panel_chrome(&initial_settings);
+        let chrome = build_panel_chrome();
         chrome.panel.set_size_request(PANEL_W, PANEL_H);
         chrome.panel.set_halign(gtk::Align::Start);
         chrome.panel.set_valign(gtk::Align::Start);
@@ -496,15 +495,6 @@ impl ClipVApp {
             });
         }
         self.win.add_controller(keys);
-
-        {
-            let me = Rc::clone(self);
-            self.chrome.pause_btn.connect_clicked(move |_| {
-                let mut s = me.settings.borrow().clone();
-                s.paused = !s.paused;
-                me.save_settings(s);
-            });
-        }
 
         {
             let me = Rc::clone(self);
@@ -812,28 +802,7 @@ impl ClipVApp {
                 self.glass.stop();
             }
         }
-        self.sync_pause_btn();
         self.refresh_theme();
-    }
-
-    fn sync_pause_btn(&self) {
-        let paused = self.settings.borrow().paused;
-        if paused {
-            self.chrome.pause_btn.add_css_class("paused");
-            self.chrome.pause_btn.set_child(Some(&{
-                let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-                b.append(&gtk::Image::from_icon_name("media-playback-start-symbolic"));
-                b.append(&gtk::Label::new(Some("Paused")));
-                b
-            }));
-            self.chrome.pause_btn.set_tooltip_text(Some("Resume clipboard capture"));
-        } else {
-            self.chrome.pause_btn.remove_css_class("paused");
-            self.chrome
-                .pause_btn
-                .set_child(Some(&gtk::Image::from_icon_name("media-playback-pause-symbolic")));
-            self.chrome.pause_btn.set_tooltip_text(Some("Pause clipboard capture"));
-        }
     }
 
     fn toggle(self: &Rc<Self>) {
@@ -898,7 +867,6 @@ impl ClipVApp {
                 *self.settings.borrow_mut() = s;
             }
         }
-        self.sync_pause_btn();
         self.refresh_theme();
         self.selected_idx.set(0);
         self.emoji_idx.set(0);
@@ -1052,9 +1020,12 @@ impl ClipVApp {
                 pinned_total = pt;
             }
         }
-        self.chrome
-            .subtitle_lbl
-            .set_text(&format!("{total} saved · {pinned_total} pinned"));
+        let subtitle = if self.settings.borrow().paused {
+            format!("Capture paused · {total} saved")
+        } else {
+            format!("{total} saved · {pinned_total} pinned")
+        };
+        self.chrome.subtitle_lbl.set_text(&subtitle);
 
         let showing_clips = self.list_showing_clips.get();
         let same_query = *self.last_query_key.borrow() == (query.clone(), filter);
@@ -1608,7 +1579,7 @@ fn attach_drag_handlers(me: &Rc<ClipVApp>, widget: &impl IsA<gtk::Widget>) {
     widget.add_controller(drag);
 }
 
-fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
+fn build_panel_chrome() -> PanelChrome {
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 7);
     panel.add_css_class("clipv-panel");
     panel.set_overflow(gtk::Overflow::Hidden);
@@ -1662,24 +1633,10 @@ fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
     switcher.append(&emoji_mode_btn);
     header.append(&switcher);
 
-    let pause_btn = gtk::Button::new();
-    pause_btn.set_widget_name("pause-btn");
-    pause_btn.add_css_class("icon-btn");
-    if settings.paused {
-        pause_btn.add_css_class("paused");
-        let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        b.append(&gtk::Image::from_icon_name("media-playback-start-symbolic"));
-        b.append(&gtk::Label::new(Some("Paused")));
-        pause_btn.set_child(Some(&b));
-    } else {
-        pause_btn.set_child(Some(&gtk::Image::from_icon_name("media-playback-pause-symbolic")));
-    }
-
     let settings_btn = gtk::Button::from_icon_name("preferences-system-symbolic");
     settings_btn.set_widget_name("settings-btn");
     settings_btn.add_css_class("icon-btn");
     settings_btn.set_tooltip_text(Some("Settings (Ctrl+,)"));
-    header.append(&pause_btn);
     header.append(&settings_btn);
     panel.append(&header);
 
@@ -1773,7 +1730,6 @@ fn build_panel_chrome(settings: &AppSettings) -> PanelChrome {
         body_stack,
         list_box,
         scroller,
-        pause_btn,
         subtitle_lbl,
         toast_lbl,
         footer,
@@ -1888,7 +1844,7 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
     backdrop.set_halign(gtk::Align::Fill);
     backdrop.set_valign(gtk::Align::Fill);
 
-    let chrome = build_panel_chrome(&settings);
+    let chrome = build_panel_chrome();
     chrome.panel.add_css_class("glass");
     chrome.panel.set_size_request(PANEL_W, PANEL_H);
     chrome.panel.set_margin_top(32);

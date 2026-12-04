@@ -200,8 +200,28 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     // ==================== PRIVACY ====================
     body.append(&eyebrow("PRIVACY"));
     let priv_group = pref_group();
+
+    let pause_row = pref_row("Pause clipboard capture", Some("Temporarily stop recording new copies"), false);
+    let pause_sw = gtk::Switch::builder()
+        .active(state.borrow().paused)
+        .valign(gtk::Align::Center)
+        .build();
+    pause_sw.add_css_class("clipv-switch");
+    {
+        let st = Rc::clone(&state);
+        let save = Rc::clone(&cb.on_save);
+        pause_sw.connect_state_set(move |_, active| {
+            st.borrow_mut().paused = active;
+            save(st.borrow().clone());
+            gtk::glib::Propagation::Proceed
+        });
+    }
+    pause_row.append(&pause_sw);
+    priv_group.append(&pause_row);
+
     let priv_inner = gtk::Box::new(gtk::Orientation::Vertical, 8);
     priv_inner.add_css_class("pref-row");
+    priv_inner.add_css_class("pref-row-sep");
 
     let ign_title = gtk::Label::builder().label("Ignored apps").xalign(0.0).build();
     ign_title.add_css_class("pref-row-title");

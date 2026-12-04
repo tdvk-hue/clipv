@@ -535,8 +535,10 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
   border: 1px solid rgba(128, 128, 128, 0.22);
 }
 .img-overlay-pill {
-  /* Original badge shape, just more see-through so the picture leads. */
-  margin: 6px;
+  /* Original badge shape, just more see-through so the picture leads.
+     Inset 3px = picture radius (10) - badge radius (7), so the two corners
+     run parallel (nested-corner rule). */
+  margin: 3px;
   padding: 2px 7px;
   border-radius: 7px;
   background-color: rgba(10, 12, 18, 0.46);

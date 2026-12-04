@@ -1129,8 +1129,13 @@ impl ClipVApp {
         self.rendered_count.set(0);
 
         if self.items.borrow().is_empty() {
+            let searching = !self.chrome.search_entry.text().is_empty() || self.filter.get() != FilterKind::All;
             let empty = gtk::Label::builder()
-                .label("No matching clips yet.\nCopy text, links, code, colors, files or images.")
+                .label(if searching {
+                    "No clips match.\nTry another search or filter."
+                } else {
+                    "Nothing copied yet.\nCopy text, links, code, colors, files or images."
+                })
                 .justify(gtk::Justification::Center)
                 .margin_top(48)
                 .build();

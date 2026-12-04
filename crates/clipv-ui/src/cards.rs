@@ -21,7 +21,7 @@ pub fn format_rel_time(ts: u64) -> String {
         .map(|d| d.as_secs())
         .unwrap_or(ts);
     let diff = now.saturating_sub(ts);
-    if diff < 45 {
+    if diff < 60 {
         "just now".into()
     } else if diff < 3600 {
         format!("{}m ago", diff / 60)
@@ -264,9 +264,9 @@ pub fn build_card(
                 .join("\n");
             let code_lbl = gtk::Label::builder()
                 .xalign(0.0)
-                .wrap(true)
-                .wrap_mode(pango::WrapMode::Char)
-                .lines(3)
+                // Code keeps its own line breaks; a line that is too long ends
+                // in "…" instead of being chopped in the middle of a word.
+                .wrap(false)
                 .ellipsize(pango::EllipsizeMode::End)
                 .build();
             code_lbl.set_markup(&highlight_code_pango(&snippet, language, is_dark));

@@ -170,6 +170,7 @@ struct ClipVApp {
     motion_fallback_timer: RefCell<Option<glib::SourceId>>,
     subview_cleanup_timer: RefCell<Option<glib::SourceId>>,
     rendered_count: Cell<usize>,
+    list_showing_clips: Cell<bool>,
     cache_gen: Cell<u64>,
     last_query_key: RefCell<(String, FilterKind)>,
     tex_cache: RefCell<HashMap<String, gdk::Texture>>,
@@ -262,6 +263,7 @@ impl ClipVApp {
             motion_fallback_timer: RefCell::new(None),
             subview_cleanup_timer: RefCell::new(None),
             rendered_count: Cell::new(0),
+            list_showing_clips: Cell::new(false),
             cache_gen: Cell::new(0),
             last_query_key: RefCell::new((String::new(), FilterKind::All)),
             tex_cache: RefCell::new(HashMap::new()),
@@ -663,6 +665,9 @@ impl ClipVApp {
                 self.chrome.body_stack.set_transition_type(trans);
                 self.chrome.body_stack.set_visible_child_name("list");
                 self.chrome.hint_lbl.set_text("Enter insert · Arrows move · Tab clipboard · Esc close");
+                if prev != ViewMode::Emoji {
+                    self.chrome.scroller.vadjustment().set_value(0.0);
+                }
                 self.rebuild_emoji_pills();
                 self.render_emoji_grid();
                 self.chrome.search_entry.grab_focus();
@@ -1051,10 +1056,15 @@ impl ClipVApp {
             .subtitle_lbl
             .set_text(&format!("{total} saved · {pinned_total} pinned"));
 
-        let same_view = *self.last_query_key.borrow() == (query.clone(), filter);
-        let unchanged =
-            same_view && fetched == *self.items.borrow() && self.chrome.list_box.first_child().is_some();
-        if unchanged {
+        let showing_clips = self.list_showing_clips.get();
+        let same_query = *self.last_query_key.borrow() == (query.clone(), filter);
+        let same_view = showing_clips && same_query;
+        if should_skip_clip_reload(
+            showing_clips,
+            same_query,
+            fetched == *self.items.borrow(),
+            self.chrome.list_box.first_child().is_some(),
+        ) {
             return;
         }
 
@@ -1094,6 +1104,8 @@ impl ClipVApp {
             glib::idle_add_local_once(move || {
                 vadj.set_value(prev_scroll);
             });
+        } else {
+            self.chrome.scroller.vadjustment().set_value(0.0);
         }
     }
 
@@ -1101,6 +1113,7 @@ impl ClipVApp {
         while let Some(ch) = self.chrome.list_box.first_child() {
             self.chrome.list_box.remove(&ch);
         }
+        self.list_showing_clips.set(true);
         self.thumb_pics.borrow_mut().clear();
         self.rendered_count.set(0);
 
@@ -1227,6 +1240,7 @@ impl ClipVApp {
         while let Some(ch) = self.chrome.list_box.first_child() {
             self.chrome.list_box.remove(&ch);
         }
+        self.list_showing_clips.set(false);
         let query = self.chrome.search_entry.text().to_string();
         let entries = emoji::filter_entries(&query, self.emoji_cat.get());
         self.chrome
@@ -2019,4 +2033,27 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
         return glib::ExitCode::FAILURE;
     }
     glib::ExitCode::SUCCESS
+}
+
+fn should_skip_clip_reload(
+    showing_clips: bool,
+    same_query: bool,
+    items_equal: bool,
+    has_children: bool,
+) -> bool {
+    showing_clips && same_query && items_equal && has_children
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_clip_reload;
+
+    #[test]
+    fn never_skips_reload_when_returning_from_emoji_grid() {
+        assert!(!should_skip_clip_reload(false, true, true, true));
+        assert!(!should_skip_clip_reload(true, false, true, true));
+        assert!(!should_skip_clip_reload(true, true, false, true));
+        assert!(!should_skip_clip_reload(true, true, true, false));
+        assert!(should_skip_clip_reload(true, true, true, true));
+    }
 }

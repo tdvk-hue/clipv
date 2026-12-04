@@ -19,14 +19,27 @@ use gtk::prelude::*;
 use gtk::{gdk, gdk_pixbuf, gio, glib, gsk};
 use shell::{GlassTracker, ShellBridge};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use theme::{PANEL_H, PANEL_RADIUS, PANEL_W, apply_theme_classes, dynamic_css, load_css, resolve_is_dark};
 
 const APP_ID: &str = "local.clipv.ui";
 const MARGIN: i32 = 14;
 const BATCH_SIZE: usize = 30;
+const THUMB_LOGICAL_W: i32 = 404;
+const THUMB_LOGICAL_H: i32 = 74;
+const MAX_THUMB_CACHE: usize = 40;
+
+struct ThumbJob {
+    epoch: u64,
+    id: ClipId,
+    blob_id: String,
+    target_w: i32,
+    target_h: i32,
+}
 
 thread_local! {
     static LIVE_RELOAD_CB: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
@@ -171,8 +184,11 @@ struct ClipVApp {
     rendered_count: Cell<usize>,
     list_showing_clips: Cell<bool>,
     cache_gen: Cell<u64>,
+    thumb_epoch: Arc<AtomicU64>,
+    thumb_tx: mpsc::Sender<ThumbJob>,
     last_query_key: RefCell<(String, FilterKind)>,
     tex_cache: RefCell<HashMap<String, gdk::Texture>>,
+    tex_cache_order: RefCell<VecDeque<String>>,
     pending_thumbs: RefCell<HashSet<String>>,
     thumb_pics: RefCell<HashMap<String, Vec<glib::WeakRef<gtk::Picture>>>>,
     search_timer: RefCell<Option<glib::SourceId>>,
@@ -238,6 +254,9 @@ impl ClipVApp {
             .and_then(|src| src.lookup("org.gnome.desktop.interface", true))
             .map(|_| gio::Settings::new("org.gnome.desktop.interface"));
 
+        let thumb_epoch = Arc::new(AtomicU64::new(0));
+        let thumb_tx = spawn_thumb_worker(Arc::clone(&thumb_epoch));
+
         let me = Rc::new(Self {
             win: win.clone(),
             overlay,
@@ -264,8 +283,11 @@ impl ClipVApp {
             rendered_count: Cell::new(0),
             list_showing_clips: Cell::new(false),
             cache_gen: Cell::new(0),
+            thumb_epoch,
+            thumb_tx,
             last_query_key: RefCell::new((String::new(), FilterKind::All)),
             tex_cache: RefCell::new(HashMap::new()),
+            tex_cache_order: RefCell::new(VecDeque::new()),
             pending_thumbs: RefCell::new(HashSet::new()),
             thumb_pics: RefCell::new(HashMap::new()),
             search_timer: RefCell::new(None),
@@ -534,7 +556,21 @@ impl ClipVApp {
                 me_thumb.pending_thumbs.borrow_mut().remove(&blob_id);
                 let pics = me_thumb.thumb_pics.borrow_mut().remove(&blob_id).unwrap_or_default();
                 if let Some(tex) = tex_opt {
-                    me_thumb.tex_cache.borrow_mut().insert(blob_id, tex.clone());
+                    {
+                        let mut cache = me_thumb.tex_cache.borrow_mut();
+                        let mut order = me_thumb.tex_cache_order.borrow_mut();
+                        if cache.insert(blob_id.clone(), tex.clone()).is_some() {
+                            order.retain(|k| k != &blob_id);
+                        }
+                        order.push_back(blob_id);
+                        while cache.len() > MAX_THUMB_CACHE {
+                            if let Some(oldest) = order.pop_front() {
+                                cache.remove(&oldest);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     for weak in pics {
                         if let Some(pic) = weak.upgrade() {
                             pic.set_paintable(Some(&tex));
@@ -577,13 +613,17 @@ impl ClipVApp {
     }
 
     fn invalidate_thumb_cache(&self, single_blob: Option<&str>) {
-        self.cache_gen.set(self.cache_gen.get().wrapping_add(1));
+        let next = self.cache_gen.get().wrapping_add(1);
+        self.cache_gen.set(next);
+        self.thumb_epoch.store(next, Ordering::Relaxed);
         if let Some(bid) = single_blob {
             self.tex_cache.borrow_mut().remove(bid);
+            self.tex_cache_order.borrow_mut().retain(|k| k != bid);
             self.pending_thumbs.borrow_mut().remove(bid);
             self.thumb_pics.borrow_mut().remove(bid);
         } else {
             self.tex_cache.borrow_mut().clear();
+            self.tex_cache_order.borrow_mut().clear();
             self.pending_thumbs.borrow_mut().clear();
             self.thumb_pics.borrow_mut().clear();
         }
@@ -1167,43 +1207,31 @@ impl ClipVApp {
         self.rendered_count.set(end);
     }
 
+    fn thumb_target_size(&self) -> (i32, i32) {
+        let scale = self
+            .win
+            .surface()
+            .map(|s| s.scale())
+            .unwrap_or_else(|| self.win.scale_factor() as f64)
+            .clamp(1.0, 3.0);
+        let eff = scale.max(2.0);
+        (
+            (THUMB_LOGICAL_W as f64 * eff).round() as i32,
+            (THUMB_LOGICAL_H as f64 * eff).round() as i32,
+        )
+    }
+
     fn enqueue_thumb(&self, id: ClipId, blob_id: &str) {
         if !self.pending_thumbs.borrow_mut().insert(blob_id.to_string()) {
             return;
         }
-        let epoch = self.cache_gen.get();
-        let bid = blob_id.to_string();
-        std::thread::spawn(move || {
-            let decoded = (|| -> Option<(Vec<u8>, i32, i32, i32, bool)> {
-                let mut c = Client::connect().ok()?;
-                let Reply::Item { image_file: Some(path), .. } = c.call(&Request::GetItem { id }).ok()? else {
-                    return None;
-                };
-                let pb = gdk_pixbuf::Pixbuf::from_file_at_scale(&path, 840, 220, true).ok()?;
-                let w = pb.width();
-                let h = pb.height();
-                let stride = pb.rowstride();
-                let has_alpha = pb.has_alpha();
-                let pixels = pb.read_pixel_bytes().to_vec();
-                Some((pixels, w, h, stride, has_alpha))
-            })();
-
-            glib::MainContext::default().invoke(move || {
-                let tex = decoded.map(|(pixels, w, h, stride, has_alpha)| {
-                    let fmt = if has_alpha {
-                        gdk::MemoryFormat::R8g8b8a8
-                    } else {
-                        gdk::MemoryFormat::R8g8b8
-                    };
-                    let bytes = glib::Bytes::from_owned(pixels);
-                    gdk::MemoryTexture::new(w, h, fmt, &bytes, stride as usize).upcast::<gdk::Texture>()
-                });
-                THUMB_DONE_CB.with(|cell| {
-                    if let Some(cb) = cell.borrow().as_ref() {
-                        cb(epoch, bid, tex);
-                    }
-                });
-            });
+        let (target_w, target_h) = self.thumb_target_size();
+        let _ = self.thumb_tx.send(ThumbJob {
+            epoch: self.cache_gen.get(),
+            id,
+            blob_id: blob_id.to_string(),
+            target_w,
+            target_h,
         });
     }
 
@@ -1991,6 +2019,98 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
     glib::ExitCode::SUCCESS
 }
 
+fn compute_cover_crop_and_size(
+    src_w: i32,
+    src_h: i32,
+    target_w: i32,
+    target_h: i32,
+) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    if src_w <= 0 || src_h <= 0 || target_w <= 0 || target_h <= 0 {
+        return None;
+    }
+    let src_ar = src_w as f64 / src_h as f64;
+    let target_ar = target_w as f64 / target_h as f64;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_ar < target_ar {
+        let ch = ((src_w as f64) / target_ar).round().clamp(1.0, src_h as f64) as i32;
+        let cy = ((src_h - ch) / 2).max(0);
+        (0, cy, src_w, ch)
+    } else {
+        let cw = ((src_h as f64) * target_ar).round().clamp(1.0, src_w as f64) as i32;
+        let cx = ((src_w - cw) / 2).max(0);
+        (cx, 0, cw, src_h)
+    };
+
+    let (out_w, out_h) = if crop_w > target_w || crop_h > target_h {
+        (target_w.min(crop_w).max(1), target_h.min(crop_h).max(1))
+    } else {
+        (crop_w, crop_h)
+    };
+    Some((crop_x, crop_y, crop_w, crop_h, out_w, out_h))
+}
+
+fn decode_crisp_thumbnail(path: &str, target_w: i32, target_h: i32) -> Option<(Vec<u8>, i32, i32, i32, bool)> {
+    let pb = gdk_pixbuf::Pixbuf::from_file(path).ok()?;
+    let (cx, cy, cw, ch, ow, oh) =
+        compute_cover_crop_and_size(pb.width(), pb.height(), target_w, target_h)?;
+    let cropped_diff = cx != 0 || cy != 0 || cw != pb.width() || ch != pb.height();
+    let final_pb = if ow < cw || oh < ch {
+        let sub = pb.new_subpixbuf(cx, cy, cw, ch);
+        sub.scale_simple(ow, oh, gdk_pixbuf::InterpType::Hyper)?
+    } else if cropped_diff {
+        let sub = pb.new_subpixbuf(cx, cy, cw, ch);
+        sub.copy()?
+    } else {
+        pb
+    };
+    let w = final_pb.width();
+    let h = final_pb.height();
+    let stride = final_pb.rowstride();
+    let has_alpha = final_pb.has_alpha();
+    let pixels = final_pb.read_pixel_bytes().to_vec();
+    Some((pixels, w, h, stride, has_alpha))
+}
+
+fn spawn_thumb_worker(thumb_epoch: Arc<AtomicU64>) -> mpsc::Sender<ThumbJob> {
+    let (tx, rx) = mpsc::channel::<ThumbJob>();
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            if job.epoch != thumb_epoch.load(Ordering::Relaxed) {
+                continue;
+            }
+            let decoded = (|| -> Option<(Vec<u8>, i32, i32, i32, bool)> {
+                let mut c = Client::connect().ok()?;
+                let Reply::Item { image_file: Some(path), .. } = c.call(&Request::GetItem { id: job.id }).ok()? else {
+                    return None;
+                };
+                if job.epoch != thumb_epoch.load(Ordering::Relaxed) {
+                    return None;
+                }
+                decode_crisp_thumbnail(&path, job.target_w, job.target_h)
+            })();
+
+            let epoch = job.epoch;
+            let bid = job.blob_id;
+            glib::MainContext::default().invoke(move || {
+                let tex = decoded.map(|(pixels, w, h, stride, has_alpha)| {
+                    let fmt = if has_alpha {
+                        gdk::MemoryFormat::R8g8b8a8
+                    } else {
+                        gdk::MemoryFormat::R8g8b8
+                    };
+                    let bytes = glib::Bytes::from_owned(pixels);
+                    gdk::MemoryTexture::new(w, h, fmt, &bytes, stride as usize).upcast::<gdk::Texture>()
+                });
+                THUMB_DONE_CB.with(|cell| {
+                    if let Some(cb) = cell.borrow().as_ref() {
+                        cb(epoch, bid, tex);
+                    }
+                });
+            });
+        }
+    });
+    tx
+}
+
 fn should_skip_clip_reload(
     showing_clips: bool,
     same_query: bool,
@@ -2002,7 +2122,7 @@ fn should_skip_clip_reload(
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_clip_reload;
+    use super::{compute_cover_crop_and_size, should_skip_clip_reload};
 
     #[test]
     fn never_skips_reload_when_returning_from_emoji_grid() {
@@ -2011,5 +2131,32 @@ mod tests {
         assert!(!should_skip_clip_reload(true, true, false, true));
         assert!(!should_skip_clip_reload(true, true, true, false));
         assert!(should_skip_clip_reload(true, true, true, true));
+    }
+
+    #[test]
+    fn cover_crop_fills_hidpi_card_and_never_upscales_small_images() {
+        // 4K 16:9 screenshot -> full width center strip, exact 808x148 crisp output
+        let (cx, cy, cw, ch, ow, oh) = compute_cover_crop_and_size(3840, 2160, 808, 148).unwrap();
+        assert_eq!((cx, cw, ow, oh), (0, 3840, 808, 148));
+        assert!(cy > 0 && ch < 2160);
+
+        // Portrait screenshot -> full 1080 width center strip, crisp 808x148 output
+        let (cx, cy, cw, ch, ow, oh) = compute_cover_crop_and_size(1080, 1920, 808, 148).unwrap();
+        assert_eq!((cx, cw, ow, oh), (0, 1080, 808, 148));
+        assert!(cy > 0 && ch < 1920);
+
+        // Square screenshot -> crisp 808x148 output
+        let (_, _, cw, _, ow, oh) = compute_cover_crop_and_size(1000, 1000, 808, 148).unwrap();
+        assert_eq!((cw, ow, oh), (1000, 808, 148));
+
+        // Ultra-wide -> horizontal center crop at full height
+        let (cx, cy, cw, ch, ow, oh) = compute_cover_crop_and_size(2400, 200, 808, 148).unwrap();
+        assert_eq!((cy, ch, ow, oh), (0, 200, 808, 148));
+        assert!(cx > 0 && cw < 2400);
+
+        // Tiny image -> center-cropped without upscaling
+        let (_, _, cw, ch, ow, oh) = compute_cover_crop_and_size(300, 100, 808, 148).unwrap();
+        assert_eq!((ow, oh), (cw, ch));
+        assert!(ow <= 300 && oh <= 100);
     }
 }

@@ -1731,8 +1731,9 @@ fn build_panel_chrome() -> PanelChrome {
     search_entry.add_css_class("clipv-search");
     panel.append(&search_entry);
 
+    // Scrolls sideways with the wheel or touchpad; no bar drawn over the pills.
     let filter_scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .hscrollbar_policy(gtk::PolicyType::External)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .build();
     let filter_strip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -1773,6 +1774,8 @@ fn build_panel_chrome() -> PanelChrome {
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .build();
     scroller.set_overflow(gtk::Overflow::Hidden);
+    scroller.add_css_class("gutter-scroll");
+    list_box.set_margin_end(10);
     scroller.set_child(Some(&list_box));
     body_stack.add_named(&scroller, Some("list"));
     body_stack.set_visible_child_name("list");

@@ -52,8 +52,10 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
         .vscrollbar_policy(gtk::PolicyType::Automatic)
         .build();
 
+    scroller.add_css_class("gutter-scroll");
     let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
     body.set_margin_bottom(4);
+    body.set_margin_end(10);
 
     // ==================== APPEARANCE ====================
     body.append(&eyebrow("APPEARANCE"));

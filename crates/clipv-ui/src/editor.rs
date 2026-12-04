@@ -144,7 +144,7 @@ pub fn build_editor_view(
 
             // Transform pills row
             let t_scroll = gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Automatic)
+                .hscrollbar_policy(gtk::PolicyType::External)
                 .vscrollbar_policy(gtk::PolicyType::Never)
                 .build();
             let t_row = gtk::Box::new(gtk::Orientation::Horizontal, 5);

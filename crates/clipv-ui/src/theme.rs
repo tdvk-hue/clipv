@@ -813,8 +813,20 @@ button.secondary-pill, button.danger-pill {
   color: #ffffff;
 }
 
-scrollbar { background: transparent; }
-scrollbar slider { min-width: 5px; border-radius: 3px; background-color: rgba(128, 128, 128, 0.35); }
+/* The scroll indicator lives in the gutter between the cards and the panel
+   edge, so it never sits on top of card borders or buttons. */
+scrolledwindow.gutter-scroll { margin-right: -10px; }
+scrollbar, scrollbar trough { background: transparent; border: none; box-shadow: none; }
+scrollbar slider {
+  min-width: 4px; min-height: 32px;
+  margin: 3px 2px;
+  border: none;
+  border-radius: 999px;
+}
+.dark-theme scrollbar slider { background-color: rgba(255, 255, 255, 0.26); }
+.dark-theme scrollbar slider:hover, .dark-theme scrollbar slider:active { background-color: rgba(255, 255, 255, 0.45); }
+.light-theme scrollbar slider { background-color: rgba(15, 23, 42, 0.24); }
+.light-theme scrollbar slider:hover, .light-theme scrollbar slider:active { background-color: rgba(15, 23, 42, 0.42); }
 "#;
 
 pub fn dynamic_css(settings: &AppSettings, is_dark: bool) -> String {

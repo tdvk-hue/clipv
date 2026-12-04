@@ -500,10 +500,8 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
 }
 .light-theme tooltip label { color: #0F172A; font-size: 11.5px; font-weight: 500; }
 
-.card-actions { opacity: 0.0; transition: opacity 100ms ease-out; }
-.clip-card:hover .card-actions,
-.clip-card.selected .card-actions,
-.clip-card.has-pin .card-actions { opacity: 1.0; }
+/* Card actions are always visible (never hidden until hover). */
+.card-actions { opacity: 1.0; }
 
 .tag-accent {
   min-width: 3px;

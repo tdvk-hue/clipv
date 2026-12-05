@@ -1454,4 +1454,172 @@ mod tests {
         let Reply::Item { item, .. } = st.handle(Request::GetItem { id }) else { panic!() };
         assert_eq!(item.mime, "text/plain", "editing file clip to plain text left stale MIME");
     }
+
+    // ---- Adversarial QA, round 2: each test fails until the defect is fixed ----
+
+    fn qa2_push_text(st: &mut State, text: &str, html: Option<&str>) -> u64 {
+        let Reply::Pushed { id: Some(id), .. } = st.handle(Request::PushClip {
+            mime: "text/plain".into(),
+            text: Some(text.into()),
+            html: html.map(str::to_string),
+            image_path: None,
+            source_app: "qa".into(),
+            sensitive: false,
+        }) else { panic!("push failed") };
+        id
+    }
+
+    fn qa2_png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&w.to_be_bytes());
+        png.extend_from_slice(&h.to_be_bytes());
+        png
+    }
+
+    /// Unlocking renumbers clips captured while locked. Without a change
+    /// notice, an open window keeps the old numbers and acts on other clips.
+    #[test]
+    fn qa2_unlock_must_not_silently_repoint_ids_at_other_clips() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let key_bytes = [7u8; 32];
+        {
+            let mut saved = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::from_bytes(&key_bytes).unwrap());
+            qa2_push_text(&mut saved, "old saved clip", None);
+        }
+
+        let mut st = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
+        let shown_id = qa2_push_text(&mut st, "typed while locked", None);
+        let before = st.revision();
+
+        st.unlock_with_key(Key::from_bytes(&key_bytes).unwrap());
+
+        let Reply::Item { item, .. } = st.handle(Request::GetItem { id: shown_id }) else { panic!() };
+        assert!(
+            item.text == "typed while locked" || st.revision() > before,
+            "id {shown_id} now means {:?} and no change was announced (revision {before} -> {})",
+            item.text,
+            st.revision()
+        );
+    }
+
+    /// Deleting a picture while the keyring is locked must remove its
+    /// unencrypted copy too.
+    #[test]
+    fn qa2_delete_while_locked_must_remove_the_plaintext_image() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
+        let img_in = r.path().join("incoming/secret.png");
+        fs::write(&img_in, qa2_png_header(4, 4)).unwrap();
+        let Reply::Pushed { id: Some(id), .. } = st.handle(Request::PushClip {
+            mime: "image/png".into(),
+            text: None,
+            html: None,
+            image_path: Some(img_in.to_string_lossy().into_owned()),
+            source_app: "shot".into(),
+            sensitive: false,
+        }) else { panic!() };
+
+        st.handle(Request::Delete { id });
+
+        let left: Vec<String> = fs::read_dir(r.path().join("outgoing"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "deleted picture is still on disk unencrypted: {left:?}");
+    }
+
+    /// A tiny file can claim to be an enormous picture; the window decodes
+    /// every stored picture in full to draw its thumbnail.
+    #[test]
+    fn qa2_picture_claiming_gigabytes_of_pixels_must_be_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+        let img_in = r.path().join("incoming/bomb.png");
+        fs::write(&img_in, qa2_png_header(60_000, 60_000)).unwrap();
+        let reply = st.handle(Request::PushClip {
+            mime: "image/png".into(),
+            text: None,
+            html: None,
+            image_path: Some(img_in.to_string_lossy().into_owned()),
+            source_app: "web".into(),
+            sensitive: false,
+        });
+        assert!(
+            !matches!(reply, Reply::Pushed { id: Some(_), .. }),
+            "stored a 24-byte file as a 60000x60000 picture (14 GB once decoded): {reply:?}"
+        );
+    }
+
+    /// One bad value in the settings file must not switch "pause capture" off
+    /// or drop the list of apps to ignore.
+    #[test]
+    fn qa2_one_bad_setting_must_not_reset_pause_and_ignored_apps() {
+        let c = tempfile::tempdir().unwrap();
+        fs::write(
+            c.path().join("settings.json"),
+            br#"{"paused": true, "ignored_apps": ["mybank"], "max_age_days": -5}"#,
+        )
+        .unwrap();
+        let s = load_settings(&c.path().to_path_buf());
+        assert!(s.paused, "capture was paused on disk but is running again after load");
+        assert_eq!(s.ignored_apps, vec!["mybank".to_string()]);
+    }
+
+    /// Settings read from disk get none of the limits applied to settings
+    /// changed in the app.
+    #[test]
+    fn qa2_settings_file_values_must_be_clamped_on_load() {
+        let c = tempfile::tempdir().unwrap();
+        fs::write(c.path().join("settings.json"), br#"{"panel_opacity": 0.0, "max_image_mb": 999999}"#).unwrap();
+        let s = load_settings(&c.path().to_path_buf());
+        assert!(s.panel_opacity >= 0.3, "panel opacity {} makes the window invisible", s.panel_opacity);
+        assert!(s.max_image_mb <= 100, "picture size cap is {} MB", s.max_image_mb);
+    }
+
+    /// Copying the same words again as plain text must not keep the
+    /// formatting from an earlier copy.
+    #[test]
+    fn qa2_plain_recopy_must_drop_formatting_from_an_earlier_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+        qa2_push_text(&mut st, "Hello", Some("<b style=\"font-size:40px\">Hello</b>"));
+        let id = qa2_push_text(&mut st, "Hello", None);
+        let Reply::Item { item, .. } = st.handle(Request::GetItem { id }) else { panic!() };
+        assert_eq!(item.html, None, "plain copy still pastes with the old formatting");
+    }
+
+    /// Every small change rewrites and re-encrypts the whole history while
+    /// holding the lock the window waits on. Run with --release.
+    #[test]
+    fn qa2_small_changes_must_stay_fast_with_large_clips_in_history() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+        let small = qa2_push_text(&mut st, "small note", None);
+        for i in 0..16 {
+            let mut big = format!("big clip {i} ");
+            big.push_str(&"lorem ipsum ".repeat((MAX_TEXT_BYTES - 64) / 12));
+            qa2_push_text(&mut st, &big, None);
+        }
+        let t = std::time::Instant::now();
+        st.handle(Request::TogglePin { id: small });
+        let pin_ms = t.elapsed().as_millis();
+        let t = std::time::Instant::now();
+        st.handle(Request::List { query: "zebra".into(), filter: FilterKind::All, limit: 120 });
+        let search_ms = t.elapsed().as_millis();
+        assert!(
+            pin_ms < 150 && search_ms < 150,
+            "with 16 large clips (64 MB): pinning one small clip took {pin_ms} ms, one search keystroke took {search_ms} ms"
+        );
+    }
 }

@@ -52,6 +52,16 @@ fn normalize_fold(s: &str) -> String {
     s.nfkc().flat_map(|c| c.to_lowercase()).collect()
 }
 
+fn is_strictly_inside(dir: &std::path::Path, candidate: &std::path::Path) -> bool {
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(canon_cand) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_cand.starts_with(&canon_dir) && canon_cand != canon_dir && canon_cand.is_file()
+}
+
 /// Moves a vault (and any encrypted image blobs) that cannot be opened out of
 /// the way (never deletes them) so history can be saved again cleanly without
 /// `gc_blobs()` wiping images that belong to the old vault.
@@ -265,18 +275,6 @@ impl State {
     }
 
     pub(crate) fn unlock_with_key(&mut self, k: Key) {
-        for it in &self.items {
-            if let ClipKind::Image { blob_id, .. } = &it.kind {
-                let fallback = self.runtime_dir.join("outgoing").join(format!("{blob_id}.img"));
-                let blob_path = self.data_dir.join("blobs").join(format!("{blob_id}.enc"));
-                if let Ok(bytes) = fs::read(&fallback) {
-                    if store::save_blob(&blob_path, &k, &bytes).is_ok() {
-                        let _ = fs::remove_file(&fallback);
-                    }
-                }
-            }
-        }
-
         match store::load_vault(&self.data_dir.join("vault.enc"), &k) {
             Loaded::Ok(snap) => {
                 let mut merged = snap.items;
@@ -299,6 +297,20 @@ impl State {
             }
             Loaded::Unreadable => {
                 self.vault_loaded = quarantine_vault(&self.data_dir);
+            }
+        }
+
+        if self.vault_loaded {
+            for it in &self.items {
+                if let ClipKind::Image { blob_id, .. } = &it.kind {
+                    let fallback = self.runtime_dir.join("outgoing").join(format!("{blob_id}.img"));
+                    let blob_path = self.data_dir.join("blobs").join(format!("{blob_id}.enc"));
+                    if let Ok(bytes) = fs::read(&fallback) {
+                        if store::save_blob(&blob_path, &k, &bytes).is_ok() {
+                            let _ = fs::remove_file(&fallback);
+                        }
+                    }
+                }
             }
         }
 
@@ -437,18 +449,24 @@ impl State {
         self.try_refresh_key();
 
         if let Some(img_path) = image_path {
-            let bytes = match fs::read(&img_path) {
+            let incoming_dir = self.runtime_dir.join("incoming");
+            let img_p = std::path::Path::new(&img_path);
+            if !is_strictly_inside(&incoming_dir, img_p) {
+                return Reply::Error { message: "image path outside incoming dir".into() };
+            }
+            let file_len = match fs::metadata(img_p) {
+                Ok(m) => usize::try_from(m.len()).unwrap_or(usize::MAX),
+                Err(e) => return Reply::Error { message: format!("stat image: {e}") },
+            };
+            if should_ignore_clip(&self.settings, &mime, None, &source_app, sensitive, Some(file_len)) {
+                let _ = fs::remove_file(img_p);
+                return Reply::Pushed { id: None, ignored: true };
+            }
+            let bytes = match fs::read(img_p) {
                 Ok(b) => b,
                 Err(e) => return Reply::Error { message: format!("read image: {e}") },
             };
-            // Remove incoming temp file once read (never delete unrelated paths)
-            if std::path::Path::new(&img_path).starts_with(self.runtime_dir.join("incoming")) {
-                let _ = fs::remove_file(&img_path);
-            }
-
-            if should_ignore_clip(&self.settings, &mime, None, &source_app, sensitive, Some(bytes.len())) {
-                return Reply::Pushed { id: None, ignored: true };
-            }
+            let _ = fs::remove_file(img_p);
 
             let hash = sha256_hex(&bytes);
             let now = now_secs();
@@ -703,6 +721,7 @@ impl State {
                 let mut settings = settings;
                 settings.max_age_days = settings.max_age_days.clamp(1, 3650);
                 settings.max_items = settings.max_items.max(10);
+                settings.max_image_mb = settings.max_image_mb.min(100);
                 settings.panel_opacity = if settings.panel_opacity.is_finite() {
                     settings.panel_opacity.clamp(0.3, 1.0)
                 } else {
@@ -792,6 +811,9 @@ impl State {
                 if text.trim().is_empty() {
                     return Reply::Error { message: "empty text".into() };
                 }
+                if text.len() > MAX_TEXT_BYTES {
+                    return Reply::Error { message: "text too large".into() };
+                }
                 if !self.items.iter().any(|i| i.id == id) {
                     return Reply::Error { message: "item not found".into() };
                 }
@@ -803,15 +825,34 @@ impl State {
                     .items
                     .iter()
                     .any(|i| i.id != id && i.hash == new_hash && i.pinned);
+                let dup_tag = self
+                    .items
+                    .iter()
+                    .find(|i| i.id != id && i.hash == new_hash)
+                    .and_then(|i| i.tag);
                 self.items.retain(|i| i.id == id || i.hash != new_hash);
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-                    let (kind, preview) = classify_text(&it.mime, &text);
+                    let (kind, preview) = classify_text("text/plain", &text);
+                    it.mime = if matches!(kind, ClipKind::File { .. }) {
+                        if it.mime.eq_ignore_ascii_case("text/uri-list")
+                            || it.mime.eq_ignore_ascii_case("x-special/gnome-copied-files")
+                        {
+                            it.mime.clone()
+                        } else {
+                            "text/uri-list".into()
+                        }
+                    } else {
+                        "text/plain".into()
+                    };
                     it.hash = new_hash;
                     it.kind = kind;
                     it.preview = preview;
                     it.text = text;
                     it.html = None;
                     it.pinned |= dup_pinned;
+                    if it.tag.is_none() {
+                        it.tag = dup_tag;
+                    }
                     it.used_at = now_secs();
                 }
                 self.gc_blobs();
@@ -1333,5 +1374,84 @@ mod tests {
             limit: 50,
         }) else { panic!() };
         assert!(items.iter().any(|i| i.id == very_old_id));
+    }
+
+    #[test]
+    fn qa_push_clip_path_traversal_must_not_delete_outside_incoming() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let victim = r.path().join("victim.txt");
+        fs::write(&victim, b"user data").unwrap();
+
+        let _ = st.handle(Request::PushClip {
+            mime: "image/png".into(),
+            text: None,
+            html: None,
+            image_path: Some(r.path().join("incoming/../victim.txt").to_string_lossy().into_owned()),
+            source_app: "evil".into(),
+            sensitive: true,
+        });
+        assert!(victim.exists(), "PushClip deleted file outside incoming/ via '..' traversal");
+    }
+
+    #[test]
+    fn qa_unlock_with_unreadable_vault_must_preserve_locked_image() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("vault.enc"), b"CLPVcorrupt").unwrap();
+
+        let mut locked = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 4, 0, 0, 0, 4];
+        let img_in = r.path().join("incoming/locked.png");
+        fs::write(&img_in, &png).unwrap();
+        let Reply::Pushed { id: Some(img_id), .. } = locked.handle(Request::PushClip {
+            mime: "image/png".into(),
+            text: None,
+            html: None,
+            image_path: Some(img_in.to_string_lossy().into_owned()),
+            source_app: "shot".into(),
+            sensitive: false,
+        }) else { panic!() };
+
+        locked.unlock_with_key(Key::random());
+        let Reply::Item { image_file, .. } = locked.handle(Request::GetItem { id: img_id }) else { panic!() };
+        assert!(
+            image_file.as_deref().is_some_and(|p| std::path::Path::new(p).exists()),
+            "image captured while locked was lost when unreadable vault was quarantined"
+        );
+    }
+
+    #[test]
+    fn qa_update_text_must_enforce_size_limit_and_reset_file_mime() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let Reply::Pushed { id: Some(id), .. } = st.handle(Request::PushClip {
+            mime: "text/uri-list".into(),
+            text: Some("file:///tmp/doc.txt".into()),
+            html: None,
+            image_path: None,
+            source_app: "files".into(),
+            sensitive: false,
+        }) else { panic!() };
+
+        let r = st.handle(Request::UpdateText {
+            id,
+            text: "x".repeat(MAX_TEXT_BYTES + 1),
+        });
+        assert!(matches!(r, Reply::Error { .. }), "UpdateText accepted > MAX_TEXT_BYTES payload: {r:?}");
+
+        st.handle(Request::UpdateText {
+            id,
+            text: "plain edited text".into(),
+        });
+        let Reply::Item { item, .. } = st.handle(Request::GetItem { id }) else { panic!() };
+        assert_eq!(item.mime, "text/plain", "editing file clip to plain text left stale MIME");
     }
 }

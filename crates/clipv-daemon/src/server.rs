@@ -1,13 +1,15 @@
 use crate::state::State;
 use clipv_proto::ipc::{Reply, Request, runtime_dir, socket_path};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const MAX_IPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -115,7 +117,9 @@ pub fn serve() -> io::Result<()> {
                     Ok((stream, _)) => {
                         let st = Arc::clone(&state);
                         let sb = Arc::clone(&subs);
-                        std::thread::spawn(move || handle_conn(stream, st, sb));
+                        if let Err(e) = std::thread::Builder::new().spawn(move || handle_conn(stream, st, sb)) {
+                            eprintln!("clipvd: connection dropped: {e}");
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
@@ -154,9 +158,18 @@ fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, subs: Subscribers) 
     let mut line = String::new();
     while !STOP.load(Ordering::Relaxed) {
         line.clear();
-        match reader.read_line(&mut line) {
+        match reader.by_ref().take((MAX_IPC_LINE_BYTES + 1) as u64).read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if line.len() > MAX_IPC_LINE_BYTES {
+            let reply = Reply::Error { message: "request too large".into() };
+            if let Ok(mut out) = serde_json::to_string(&reply) {
+                out.push('\n');
+                let _ = writer.write_all(out.as_bytes());
+                let _ = writer.flush();
+            }
+            break;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -182,7 +195,7 @@ fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, subs: Subscribers) 
                 let mut eof_buf = String::new();
                 while !STOP.load(Ordering::Relaxed) {
                     eof_buf.clear();
-                    match reader.read_line(&mut eof_buf) {
+                    match reader.by_ref().take(4096).read_line(&mut eof_buf) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {}
                     }

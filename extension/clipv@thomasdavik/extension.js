@@ -392,7 +392,7 @@ export default class ClipVBridge extends Extension {
         const h = typeof rect.get_height === 'function' ? rect.get_height() : (rect.size?.height ?? rect.height ?? 0);
         if (!Number.isFinite(x) || !Number.isFinite(y))
             return null;
-        if (x <= 2 && y <= 2)
+        if (x >= 0 && x <= 2 && y >= 0 && y <= 2)
             return null;
         return {x, y, w: Number.isFinite(w) ? w : 0, h: Number.isFinite(h) ? h : 0};
     }
@@ -423,7 +423,7 @@ export default class ClipVBridge extends Extension {
         if (!rect)
             return null;
         const {x, y, h} = rect;
-        if (!Number.isFinite(x) || !Number.isFinite(y) || (x <= 2 && y <= 2))
+        if (!Number.isFinite(x) || !Number.isFinite(y) || (x >= 0 && x <= 2 && y >= 0 && y <= 2))
             return null;
 
         if (focusWin && (focusWin.get_gtk_application_id?.() ?? focusWin.get_wm_class() ?? '') !== UI_APP_ID) {

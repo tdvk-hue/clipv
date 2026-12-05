@@ -175,12 +175,18 @@ pub fn parse_file_uris(mime: &str, text: &str) -> Option<Vec<String>> {
                 rest
             };
             if path.starts_with('/') {
-                paths.push(percent_decode(path));
+                let decoded = sanitize_display(&percent_decode(path)).replace(['\n', '\r'], "");
+                if !decoded.is_empty() {
+                    paths.push(decoded);
+                }
             } else {
                 return None;
             }
         } else if uri_mime && l.starts_with('/') {
-            paths.push(l.to_string());
+            let cleaned = sanitize_display(l).replace(['\n', '\r'], "");
+            if !cleaned.is_empty() {
+                paths.push(cleaned);
+            }
         } else {
             return None;
         }
@@ -544,5 +550,16 @@ mod tests {
     fn sanitizes_bidi_and_control_chars() {
         let dirty = "hello\x00\u{202E}world\x07\nline2";
         assert_eq!(sanitize_display(dirty), "helloworld\nline2");
+    }
+
+    #[test]
+    fn qa_file_uri_percent_decode_must_not_reintroduce_bidi_or_nul() {
+        let (kind, preview) = classify_text("text/uri-list", "file:///tmp/invoice_%E2%80%AEgpj.exe%00");
+        assert!(!preview.contains('\u{202E}') && !preview.contains('\0'), "preview retained decoded bidi/NUL: {preview:?}");
+        if let ClipKind::File { paths, .. } = kind {
+            assert!(!paths[0].contains('\u{202E}') && !paths[0].contains('\0'), "path retained decoded bidi/NUL: {:?}", paths);
+        } else {
+            panic!("expected File kind");
+        }
     }
 }

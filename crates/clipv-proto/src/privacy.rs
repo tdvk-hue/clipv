@@ -19,17 +19,17 @@ pub fn should_ignore_clip(
 
     let lower_app = source_app.trim().to_ascii_lowercase();
     if !lower_app.is_empty()
-        && settings
-            .ignored_apps
-            .iter()
-            .any(|pattern| !pattern.is_empty() && lower_app.contains(&pattern.to_ascii_lowercase()))
+        && settings.ignored_apps.iter().any(|pattern| {
+            let p = pattern.trim().to_ascii_lowercase();
+            !p.is_empty() && lower_app.contains(&p)
+        })
     {
         return true;
     }
 
     if let Some(bytes) = image_bytes {
         let max_bytes = settings.max_image_mb.saturating_mul(1024 * 1024);
-        if bytes == 0 || (max_bytes > 0 && bytes > max_bytes) {
+        if bytes == 0 || bytes > max_bytes {
             return true;
         }
     } else if let Some(t) = text {
@@ -55,5 +55,15 @@ mod tests {
         assert!(should_ignore_clip(&s, "x-kde-passwordManagerHint", Some("1"), "firefox.desktop", false, None));
         assert!(should_ignore_clip(&s, "text/plain", Some("   \n  "), "firefox.desktop", false, None));
         assert!(!should_ignore_clip(&s, "text/plain", Some("hello"), "firefox.desktop", false, None));
+    }
+
+    #[test]
+    fn qa_max_image_mb_zero_must_not_allow_unbounded_images() {
+        let mut s = AppSettings::default();
+        s.max_image_mb = 0;
+        assert!(
+            should_ignore_clip(&s, "image/png", None, "shot", false, Some(500 * 1024 * 1024)),
+            "max_image_mb=0 bypassed image size cap"
+        );
     }
 }

@@ -91,7 +91,7 @@ fn is_tracking_param(key: &str) -> bool {
 
 pub fn strip_url_tracking(input: &str) -> Option<String> {
     let s = input.trim();
-    if !(s.starts_with("http://") || s.starts_with("https://")) {
+    if s.contains(char::is_whitespace) || !(s.starts_with("http://") || s.starts_with("https://")) {
         return None;
     }
     let (base_and_query, frag) = match s.find('#') {
@@ -181,5 +181,11 @@ mod tests {
         assert!(pretty.contains('\n'));
         assert!(pretty.contains("  \"b\": 2"));
         assert!(TextTransform::FormatJson.apply("hello world").is_none());
+    }
+
+    #[test]
+    fn qa_strip_url_tracking_must_not_eat_prose_after_url() {
+        let res = TextTransform::StripUrlTracking.apply("https://example.com/post?utm_source=x check out this note");
+        assert!(res.is_none(), "StripUrlTracking truncated non-URL prose to {res:?}");
     }
 }

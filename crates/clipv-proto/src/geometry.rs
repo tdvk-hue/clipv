@@ -5,8 +5,11 @@ pub fn is_valid_anchor(anchor: AnchorPos) -> bool {
     if anchor.source == AnchorSource::Center {
         return true;
     }
-    let mon_w = anchor.mon_w.max(1);
-    let mon_h = anchor.mon_h.max(1);
+    if anchor.mon_w <= 0 || anchor.mon_h <= 0 {
+        return false;
+    }
+    let mon_w = anchor.mon_w;
+    let mon_h = anchor.mon_h;
     let pad = 32;
     let in_bounds = anchor.x >= anchor.mon_x - pad
         && anchor.y >= anchor.mon_y - pad
@@ -15,7 +18,12 @@ pub fn is_valid_anchor(anchor: AnchorPos) -> bool {
     if !in_bounds {
         return false;
     }
-    if anchor.source == AnchorSource::Caret && anchor.x <= 2 && anchor.y <= 2 {
+    if anchor.source == AnchorSource::Caret
+        && anchor.x >= 0
+        && anchor.x <= 2
+        && anchor.y >= 0
+        && anchor.y <= 2
+    {
         return false;
     }
     true
@@ -412,5 +420,36 @@ mod tests {
             focus_w: 0,
             source: AnchorSource::Pointer,
         }));
+    }
+
+    #[test]
+    fn qa_is_valid_anchor_negative_monitor_and_zero_size() {
+        let neg_mon = AnchorPos {
+            x: -900,
+            y: -500,
+            mon_x: -1920,
+            mon_y: -1080,
+            mon_w: 1920,
+            mon_h: 1080,
+            caret_h: 20,
+            focus_x: -1920,
+            focus_w: 1920,
+            source: AnchorSource::Caret,
+        };
+        assert!(is_valid_anchor(neg_mon), "valid caret on negative-offset monitor rejected");
+
+        let zero_mon = AnchorPos {
+            x: 10,
+            y: 10,
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: 0,
+            mon_h: 0,
+            caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
+            source: AnchorSource::Pointer,
+        };
+        assert!(!is_valid_anchor(zero_mon), "zero-size monitor anchor accepted");
     }
 }

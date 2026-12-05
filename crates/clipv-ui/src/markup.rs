@@ -170,11 +170,19 @@ pub fn highlight_query_pango(text: &str, query: &str, is_dark: bool) -> String {
         return glib::markup_escape_text(text).into();
     }
 
-    let lower = text.to_lowercase();
-    if lower.len() != text.len() {
-        // Fallback safely when case-folding changes byte offsets (rare non-ASCII)
-        return glib::markup_escape_text(text).into();
+    let mut lower = String::with_capacity(text.len());
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(text.len() + 1);
+    for (orig_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let s = lc.encode_utf8(&mut buf);
+            lower.push_str(s);
+            for _ in 0..s.len() {
+                lower_to_orig.push(orig_idx);
+            }
+        }
     }
+    lower_to_orig.push(text.len());
 
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for tok in &tokens {
@@ -182,8 +190,10 @@ pub fn highlight_query_pango(text: &str, query: &str, is_dark: bool) -> String {
         while let Some(pos) = lower[start..].find(tok.as_str()) {
             let abs = start + pos;
             let end = abs + tok.len();
-            if text.is_char_boundary(abs) && text.is_char_boundary(end) {
-                ranges.push((abs, end));
+            if let (Some(&orig_start), Some(&orig_end)) = (lower_to_orig.get(abs), lower_to_orig.get(end)) {
+                if orig_start < orig_end && text.is_char_boundary(orig_start) && text.is_char_boundary(orig_end) {
+                    ranges.push((orig_start, orig_end));
+                }
             }
             start = abs + tok.len().max(1);
         }
@@ -248,5 +258,11 @@ mod tests {
         assert!(m.contains("Release"));
         assert!(m.contains("&amp;"));
         assert!(m.contains("background='#2563EB'"));
+    }
+
+    #[test]
+    fn qa_highlight_query_must_not_highlight_wrong_slice_on_mixed_casefold() {
+        let m = highlight_query_pango("İİabcdK", "ab", true);
+        assert!(!m.contains(">cd</span>"), "highlighted wrong characters 'cd' instead of 'ab': {m}");
     }
 }

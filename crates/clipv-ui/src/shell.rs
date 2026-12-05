@@ -42,15 +42,15 @@ impl ShellBridge {
         };
         // Newer shell helper also reports how tall the text line is. A helper
         // loaded before an update only knows the older call.
-        let (x, y, caret_h, mon_x, mon_y, mon_w, mon_h, scale, src) = match call("GetAnchorRect", "(iiiiiiiis)") {
-            Ok(r) => match r.get::<(i32, i32, i32, i32, i32, i32, i32, i32, String)>() {
+        let (x, y, caret_h, focus_x, focus_w, mon_x, mon_y, mon_w, mon_h, scale, src) = match call("GetAnchorRect", "(iiiiiiiiiis)") {
+            Ok(r) => match r.get::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, String)>() {
                 Some(t) => t,
                 None => return None,
             },
             Err(e) if e.matches(gio::IOErrorEnum::TimedOut) => return None,
             Err(_) => match call("GetAnchor", "(iiiiiiis)") {
                 Ok(r) => match r.get::<(i32, i32, i32, i32, i32, i32, i32, String)>() {
-                    Some((x, y, mx, my, mw, mh, sc, src)) => (x, y, 0, mx, my, mw, mh, sc, src),
+                    Some((x, y, mx, my, mw, mh, sc, src)) => (x, y, 0, 0, 0, mx, my, mw, mh, sc, src),
                     None => return None,
                 },
                 Err(e) => {
@@ -77,6 +77,8 @@ impl ShellBridge {
             mon_w,
             mon_h,
             caret_h: caret_h.max(0),
+            focus_x,
+            focus_w: focus_w.max(0),
             source,
         })
     }

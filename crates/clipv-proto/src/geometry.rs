@@ -44,6 +44,8 @@ pub fn scale_anchor_to_window(anchor: AnchorPos, win_w: i32, win_h: i32) -> Anch
         mon_w: win_w,
         mon_h: win_h,
         caret_h: (anchor.caret_h as f64 * sy).round() as i32,
+        focus_x: anchor.mon_x + ((anchor.focus_x - anchor.mon_x) as f64 * sx).round() as i32,
+        focus_w: (anchor.focus_w as f64 * sx).round() as i32,
         source: anchor.source,
     }
 }
@@ -69,7 +71,8 @@ const BOTTOM_INPUT_ZONE: i32 = 300;
 ///   only ever covered when the screen is too small for all four.
 /// - **Pointer:** beside the pointer with the panel top at eye level. If that
 ///   would press the panel against the bottom edge, or the pointer is in the
-///   bottom input-box zone, it opens above the pointer instead.
+///   bottom input-box zone, it opens straight above the pointer, centred on it.
+/// - A panel above or below its anchor is kept over the window being typed in.
 pub fn compute_popup_pos(
     anchor: AnchorPos,
     mode: AnchorMode,
@@ -91,8 +94,20 @@ pub fn compute_popup_pos(
     let local_x = anchor.x - anchor.mon_x;
     let local_y = anchor.y - anchor.mon_y;
 
+    // Keeps a panel that sits above or below the anchor over the window being
+    // typed in, instead of hanging out over its neighbour.
+    let within_focus = |x: i32| {
+        let left = anchor.focus_x - anchor.mon_x;
+        let right = left + anchor.focus_w;
+        if anchor.focus_w >= panel_w + 16 && local_x >= left && local_x <= right {
+            x.clamp(left + 8, right - panel_w - 8)
+        } else {
+            x
+        }
+    };
+
     let (x, y) = if anchor.source == AnchorSource::Pointer {
-        let x = if local_x + POINTER_GAP_X + panel_w + margin <= mon_w {
+        let beside_x = if local_x + POINTER_GAP_X + panel_w + margin <= mon_w {
             local_x + POINTER_GAP_X
         } else {
             local_x - panel_w - POINTER_GAP_X
@@ -100,14 +115,14 @@ pub fn compute_popup_pos(
         let eye_y = local_y - 24;
         let above_y = local_y - panel_h - POINTER_GAP_ABOVE;
         let in_bottom_zone = local_y > mon_h - BOTTOM_INPUT_ZONE;
-        let y = if !in_bottom_zone && eye_y <= max_y {
-            eye_y
+        if !in_bottom_zone && eye_y <= max_y {
+            (beside_x, eye_y)
         } else if above_y >= margin {
-            above_y
+            // Straight above the pointer, centred on it.
+            (within_focus(local_x - panel_w / 2), above_y)
         } else {
-            eye_y
-        };
-        (x, y)
+            (beside_x, eye_y)
+        }
     } else {
         let caret_h = if anchor.caret_h > 0 {
             anchor.caret_h.min(panel_h)
@@ -120,9 +135,9 @@ pub fn compute_popup_pos(
         let right_x = local_x + 20;
         let left_x = local_x - panel_w - 20;
         if below_y <= max_y {
-            (local_x, below_y)
+            (within_focus(local_x), below_y)
         } else if above_y >= margin {
-            (local_x, above_y)
+            (within_focus(local_x), above_y)
         } else if right_x <= max_x {
             (right_x, local_y - panel_h / 3)
         } else if left_x >= margin {
@@ -152,6 +167,8 @@ mod tests {
             mon_w: 1920,
             mon_h: 1080,
             caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
             source,
         }
     }
@@ -172,7 +189,7 @@ mod tests {
         // Pointer in bottom input-box zone (1080 height): opens cleanly above cursor/textbox
         assert_eq!(
             compute_popup_pos(anchor(500, 1000, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (516, 1000 - 626 - 42)
+            (500 - 224, 1000 - 626 - 42)
         );
         // Pointer in bottom input-box zone (1662-tall work area, e.g. Antigravity composer at y=1520)
         let mut tall = anchor(1300, 1520, 0, 32, AnchorSource::Pointer);
@@ -180,7 +197,7 @@ mod tests {
         tall.mon_h = 1662;
         assert_eq!(
             compute_popup_pos(tall, AnchorMode::Smart, pw, ph, m),
-            (1316, (1520 - 32) - 626 - 42)
+            (1300 - 224, (1520 - 32) - 626 - 42)
         );
         // Mid-lower pointer (outside bottom 300px zone): stays smoothly at eye-level (994)
         tall.x = 500;
@@ -226,7 +243,7 @@ mod tests {
         // From 682 on, above fits: use it instead of pressing against the bottom edge.
         assert_eq!(
             compute_popup_pos(anchor(500, 700, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
-            (516, 700 - 626 - 42)
+            (500 - 224, 700 - 626 - 42)
         );
         // Tall work area, pointer just above a chat composer: opens above, composer stays clear.
         let mut tall = anchor(1300, 1332, 0, 32, AnchorSource::Pointer);
@@ -288,6 +305,26 @@ mod tests {
     }
 
     #[test]
+    fn stays_over_the_window_being_typed_in() {
+        let (pw, ph, m) = (448, 626, 14);
+        // Window fills the left half (0..960). Pointer in its message box near the right edge.
+        let mut a = anchor(900, 1000, 0, 0, AnchorSource::Pointer);
+        a.focus_x = 0;
+        a.focus_w = 960;
+        assert_eq!(compute_popup_pos(a, AnchorMode::Smart, pw, ph, m), (960 - 448 - 8, 1000 - 626 - 42));
+        // Same for a caret: panel is pulled back over the window, still above the line.
+        let mut c = anchor(900, 1000, 0, 0, AnchorSource::Caret);
+        c.caret_h = 20;
+        c.focus_x = 0;
+        c.focus_w = 960;
+        assert_eq!(compute_popup_pos(c, AnchorMode::Smart, pw, ph, m), (960 - 448 - 8, 1000 - 20 - 14 - 626));
+        // A window too narrow to hold the panel is ignored.
+        c.focus_w = 300;
+        c.x = 200;
+        assert_eq!(compute_popup_pos(c, AnchorMode::Smart, pw, ph, m).0, 200);
+    }
+
+    #[test]
     fn scales_anchor_when_window_size_differs() {
         let a = AnchorPos {
             x: 1920,
@@ -297,6 +334,8 @@ mod tests {
             mon_w: 3840,
             mon_h: 2160,
             caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
             source: AnchorSource::Pointer,
         };
         let s = scale_anchor_to_window(a, 3072, 1728);
@@ -317,6 +356,8 @@ mod tests {
             mon_w: 3072,
             mon_h: 1662,
             caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
             source: AnchorSource::Caret,
         }));
         // (0, 0) bogus caret with mon_y = 0
@@ -328,6 +369,8 @@ mod tests {
             mon_w: 1920,
             mon_h: 1080,
             caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
             source: AnchorSource::Caret,
         }));
         // Valid caret inside work area
@@ -339,6 +382,8 @@ mod tests {
             mon_w: 3072,
             mon_h: 1662,
             caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
             source: AnchorSource::Caret,
         }));
         // Caret outside monitor bounds
@@ -350,6 +395,8 @@ mod tests {
             mon_w: 3072,
             mon_h: 1662,
             caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
             source: AnchorSource::Caret,
         }));
         // Valid pointer
@@ -361,6 +408,8 @@ mod tests {
             mon_w: 3072,
             mon_h: 1662,
             caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
             source: AnchorSource::Pointer,
         }));
     }

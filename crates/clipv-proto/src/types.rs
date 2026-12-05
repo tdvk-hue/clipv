@@ -166,6 +166,12 @@ pub struct AnchorPos {
     /// Height of the text line at a caret anchor; 0 when unknown.
     #[serde(default)]
     pub caret_h: i32,
+    /// Left edge and width of the window being typed in (same coordinates
+    /// as `x`); width 0 when unknown.
+    #[serde(default)]
+    pub focus_x: i32,
+    #[serde(default)]
+    pub focus_w: i32,
     pub source: AnchorSource,
 }
 

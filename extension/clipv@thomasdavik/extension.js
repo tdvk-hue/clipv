@@ -44,6 +44,8 @@ const IFACE = `
       <arg type="i" direction="out" name="x"/>
       <arg type="i" direction="out" name="y"/>
       <arg type="i" direction="out" name="caret_h"/>
+      <arg type="i" direction="out" name="focus_x"/>
+      <arg type="i" direction="out" name="focus_w"/>
       <arg type="i" direction="out" name="mon_x"/>
       <arg type="i" direction="out" name="mon_y"/>
       <arg type="i" direction="out" name="mon_w"/>
@@ -448,7 +450,16 @@ export default class ClipVBridge extends Extension {
 
         const work = Main.layoutManager.getWorkAreaForMonitor(monIdx);
         const scale = Math.round(global.display.get_monitor_scale(monIdx) * 100);
-        return {x, y, h, work, scale, source};
+        // The window being typed in, so the popup can stay over it.
+        let fx = 0, fw = 0;
+        try {
+            const frame = focusWin?.get_frame_rect?.();
+            if (frame && frame.width > 0) {
+                fx = frame.x;
+                fw = frame.width;
+            }
+        } catch { /* window went away */ }
+        return {x, y, h, fx, fw, work, scale, source};
     }
 
     async GetAnchorAsync(_params, invocation) {
@@ -463,9 +474,9 @@ export default class ClipVBridge extends Extension {
     async GetAnchorRectAsync(_params, invocation) {
         if (!await this._ensureAllowed(invocation))
             return;
-        const {x, y, h, work, scale, source} = this._resolveAnchor();
-        invocation.return_value(new GLib.Variant('(iiiiiiiis)', [
-            x, y, h, work.x, work.y, work.width, work.height, scale, source,
+        const {x, y, h, fx, fw, work, scale, source} = this._resolveAnchor();
+        invocation.return_value(new GLib.Variant('(iiiiiiiiiis)', [
+            x, y, h, fx, fw, work.x, work.y, work.width, work.height, scale, source,
         ]));
     }
 

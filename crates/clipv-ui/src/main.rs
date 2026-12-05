@@ -173,6 +173,8 @@ struct ClipVApp {
     emoji_idx: Cell<usize>,
     emoji_cat: Cell<EmojiCategory>,
     filter: Cell<FilterKind>,
+    tab_on_filters: Cell<bool>,
+    filter_order: RefCell<Vec<FilterKind>>,
     mode: Cell<ViewMode>,
     shown: Cell<bool>,
     was_active: Cell<bool>,
@@ -274,6 +276,8 @@ impl ClipVApp {
             emoji_idx: Cell::new(0),
             emoji_cat: Cell::new(EmojiCategory::All),
             filter: Cell::new(FilterKind::All),
+            tab_on_filters: Cell::new(false),
+            filter_order: RefCell::new(Vec::new()),
             mode: Cell::new(ViewMode::Clipboard),
             shown: Cell::new(false),
             was_active: Cell::new(false),
@@ -459,13 +463,29 @@ impl ClipVApp {
                 }
 
                 match key {
+                    gdk::Key::ISO_Left_Tab => {
+                        me.set_tab_on_filters(!me.tab_on_filters.get());
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Tab if shift => {
+                        me.set_tab_on_filters(!me.tab_on_filters.get());
+                        glib::Propagation::Stop
+                    }
                     gdk::Key::Tab => {
-                        let next = if mode == ViewMode::Clipboard {
-                            ViewMode::Emoji
+                        if me.tab_on_filters.get() {
+                            if mode == ViewMode::Clipboard {
+                                me.cycle_filter(1);
+                            } else {
+                                me.cycle_emoji_category(1);
+                            }
                         } else {
-                            ViewMode::Clipboard
-                        };
-                        me.set_mode(next);
+                            let next = if mode == ViewMode::Clipboard {
+                                ViewMode::Emoji
+                            } else {
+                                ViewMode::Clipboard
+                            };
+                            me.set_mode(next);
+                        }
                         glib::Propagation::Stop
                     }
                     gdk::Key::Down => {
@@ -482,6 +502,14 @@ impl ClipVApp {
                     }
                     gdk::Key::Right if mode == ViewMode::Emoji => {
                         me.move_emoji(1);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Left if mode == ViewMode::Clipboard && me.chrome.search_entry.text().is_empty() => {
+                        me.cycle_filter(-1);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Right if mode == ViewMode::Clipboard && me.chrome.search_entry.text().is_empty() => {
+                        me.cycle_filter(1);
                         glib::Propagation::Stop
                     }
                     gdk::Key::Return | gdk::Key::KP_Enter => {
@@ -687,7 +715,7 @@ impl ClipVApp {
                 };
                 self.chrome.body_stack.set_transition_type(trans);
                 self.chrome.body_stack.set_visible_child_name("list");
-                self.chrome.hint_lbl.set_text("Enter paste · Shift+Enter plain · Ctrl+E edit · Tab emoji");
+                self.update_footer_hint();
                 self.reload_items();
                 self.chrome.search_entry.grab_focus();
                 self.schedule_subview_cleanup();
@@ -702,7 +730,7 @@ impl ClipVApp {
                 };
                 self.chrome.body_stack.set_transition_type(trans);
                 self.chrome.body_stack.set_visible_child_name("list");
-                self.chrome.hint_lbl.set_text("Enter insert · Arrows move · Tab clipboard · Esc close");
+                self.update_footer_hint();
                 if prev != ViewMode::Emoji {
                     self.chrome.scroller.vadjustment().set_value(0.0);
                 }
@@ -712,6 +740,7 @@ impl ClipVApp {
                 self.schedule_subview_cleanup();
             }
             ViewMode::Editor(id) => {
+                self.set_tab_on_filters(false);
                 if let Some(view) = self.build_editor_for(id) {
                     if let Some(old) = self.chrome.body_stack.child_by_name("subview") {
                         self.chrome.body_stack.remove(&old);
@@ -724,6 +753,7 @@ impl ClipVApp {
                 }
             }
             ViewMode::Settings => {
+                self.set_tab_on_filters(false);
                 let view = self.build_settings_inline();
                 if let Some(old) = self.chrome.body_stack.child_by_name("subview") {
                     self.chrome.body_stack.remove(&old);
@@ -1088,6 +1118,7 @@ impl ClipVApp {
         self.pending_pointer_snap.set(false);
         self.cancel_motion_fallback_timer();
         self.cancel_subview_cleanup();
+        self.set_tab_on_filters(false);
         self.chrome.panel.set_opacity(1.0);
         self.shown.set(false);
         self.was_active.set(false);
@@ -1534,6 +1565,55 @@ impl ClipVApp {
         self.reload_items();
     }
 
+    fn update_footer_hint(&self) {
+        let txt = match (self.mode.get(), self.tab_on_filters.get()) {
+            (ViewMode::Clipboard, false) => "Enter paste · Tab emoji · Shift+Tab filters",
+            (ViewMode::Clipboard, true) => "Tab next filter · ←/→ step · Shift+Tab clips/emoji",
+            (ViewMode::Emoji, false) => "Enter insert · Tab clips · Shift+Tab categories",
+            (ViewMode::Emoji, true) => "Tab next category · Shift+Tab clips/emoji · Enter insert",
+            _ => return,
+        };
+        self.chrome.hint_lbl.set_text(txt);
+    }
+
+    fn set_tab_on_filters(&self, on: bool) {
+        self.tab_on_filters.set(on);
+        if on {
+            self.chrome.filter_strip.add_css_class("tab-focused");
+        } else {
+            self.chrome.filter_strip.remove_css_class("tab-focused");
+        }
+        self.update_footer_hint();
+    }
+
+    fn cycle_filter(self: &Rc<Self>, delta: isize) {
+        let mut order = self.filter_order.borrow().clone();
+        if order.is_empty() {
+            order = vec![
+                FilterKind::All,
+                FilterKind::Pinned,
+                FilterKind::Text,
+                FilterKind::Images,
+                FilterKind::Links,
+                FilterKind::Code,
+                FilterKind::Files,
+                FilterKind::Colors,
+            ];
+        }
+        let next = step_wrap(&order, self.filter.get(), delta);
+        self.filter.set(next);
+        self.selected_idx.set(0);
+        self.reload_items();
+    }
+
+    fn cycle_emoji_category(self: &Rc<Self>, delta: isize) {
+        let next = step_wrap(&EmojiCategory::ALL, self.emoji_cat.get(), delta);
+        self.emoji_cat.set(next);
+        self.emoji_idx.set(0);
+        self.rebuild_emoji_pills();
+        self.render_emoji_grid();
+    }
+
     fn rebuild_filter_pills(self: &Rc<Self>, active_tags: &[TagColor]) {
         while let Some(ch) = self.chrome.filter_strip.first_child() {
             self.chrome.filter_strip.remove(&ch);
@@ -1548,12 +1628,16 @@ impl ClipVApp {
             ("Files", FilterKind::Files),
             ("Colors", FilterKind::Colors),
         ];
+        let mut order: Vec<FilterKind> = Vec::with_capacity(specs.len() + active_tags.len());
         let active = self.filter.get();
+        let mut active_btn: Option<gtk::Button> = None;
         for (label, fk) in specs {
+            order.push(fk);
             let btn = gtk::Button::with_label(label);
             btn.add_css_class("filter-pill");
             if active == fk {
                 btn.add_css_class("active");
+                active_btn = Some(btn.clone());
             }
             let me = Rc::clone(self);
             btn.connect_clicked(move |_| {
@@ -1565,11 +1649,14 @@ impl ClipVApp {
         }
 
         for t in active_tags {
+            let fk = FilterKind::Tag(*t);
+            order.push(fk);
             let dot_btn = gtk::Button::new();
             dot_btn.add_css_class("tag-chip");
             dot_btn.add_css_class(&format!("tag-{}", t.label().to_ascii_lowercase()));
-            if active == FilterKind::Tag(*t) {
+            if active == fk {
                 dot_btn.add_css_class("active");
+                active_btn = Some(dot_btn.clone());
             }
             dot_btn.set_valign(gtk::Align::Center);
             dot_btn.set_tooltip_text(Some(&format!("Filter: {}", t.label())));
@@ -1587,6 +1674,10 @@ impl ClipVApp {
             });
             self.chrome.filter_strip.append(&dot_btn);
         }
+        *self.filter_order.borrow_mut() = order;
+        if let Some(btn) = active_btn {
+            scroll_filter_pill_into_view(&self.chrome.filter_scroll, &self.chrome.filter_strip, &btn);
+        }
     }
 
     fn rebuild_emoji_pills(self: &Rc<Self>) {
@@ -1594,11 +1685,13 @@ impl ClipVApp {
             self.chrome.filter_strip.remove(&ch);
         }
         let active = self.emoji_cat.get();
+        let mut active_btn: Option<gtk::Button> = None;
         for cat in EmojiCategory::ALL {
             let btn = gtk::Button::with_label(cat.label());
             btn.add_css_class("filter-pill");
             if active == cat {
                 btn.add_css_class("active");
+                active_btn = Some(btn.clone());
             }
             let me = Rc::clone(self);
             btn.connect_clicked(move |_| {
@@ -1608,6 +1701,9 @@ impl ClipVApp {
                 me.render_emoji_grid();
             });
             self.chrome.filter_strip.append(&btn);
+        }
+        if let Some(btn) = active_btn {
+            scroll_filter_pill_into_view(&self.chrome.filter_scroll, &self.chrome.filter_strip, &btn);
         }
     }
 
@@ -1791,6 +1887,7 @@ fn build_panel_chrome() -> PanelChrome {
         .vscrollbar_policy(gtk::PolicyType::Never)
         .build();
     let filter_strip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    filter_strip.add_css_class("filter-strip");
     filter_scroll.set_child(Some(&filter_strip));
     panel.append(&filter_scroll);
 
@@ -1844,7 +1941,7 @@ fn build_panel_chrome() -> PanelChrome {
     let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     footer.add_css_class("footer-bar");
     let hint_lbl = gtk::Label::builder()
-        .label("Enter paste · Shift+Enter plain · Ctrl+E edit · Tab emoji")
+        .label("Enter paste · Tab emoji · Shift+Tab filters")
         .xalign(0.0)
         .hexpand(true)
         .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -2288,6 +2385,41 @@ fn spawn_thumb_worker(thumb_epoch: Arc<AtomicU64>) -> mpsc::Sender<ThumbJob> {
     tx
 }
 
+fn step_wrap<T: Copy + PartialEq>(items: &[T], current: T, delta: isize) -> T {
+    if items.is_empty() {
+        return current;
+    }
+    let idx = items.iter().position(|&x| x == current).unwrap_or(0) as isize;
+    let next = (idx + delta).rem_euclid(items.len() as isize) as usize;
+    items[next]
+}
+
+fn scroll_filter_pill_into_view(scroll: &gtk::ScrolledWindow, strip: &gtk::Box, btn: &gtk::Button) {
+    let scroll = scroll.clone();
+    let strip = strip.clone();
+    let btn = btn.clone();
+    glib::idle_add_local_once(move || {
+        let Some(bounds) = btn.compute_bounds(&strip) else { return };
+        let adj = scroll.hadjustment();
+        let page = adj.page_size();
+        if page <= 0.0 {
+            return;
+        }
+        let cur = adj.value();
+        let left = bounds.x() as f64;
+        let right = (bounds.x() + bounds.width()) as f64;
+        let pad = 8.0;
+        let target = if left - pad < cur {
+            (left - pad).max(adj.lower())
+        } else if right + pad > cur + page {
+            (right + pad - page).min((adj.upper() - page).max(adj.lower()))
+        } else {
+            return;
+        };
+        adj.set_value(target);
+    });
+}
+
 fn should_skip_clip_reload(
     showing_clips: bool,
     same_query: bool,
@@ -2299,7 +2431,18 @@ fn should_skip_clip_reload(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_cover_crop_and_size, should_skip_clip_reload};
+    use super::{compute_cover_crop_and_size, should_skip_clip_reload, step_wrap};
+    use clipv_proto::FilterKind;
+
+    #[test]
+    fn step_wrap_cycles_filters_forward_and_backward() {
+        let items = [FilterKind::All, FilterKind::Pinned, FilterKind::Text, FilterKind::Images];
+        assert_eq!(step_wrap(&items, FilterKind::All, 1), FilterKind::Pinned);
+        assert_eq!(step_wrap(&items, FilterKind::Images, 1), FilterKind::All);
+        assert_eq!(step_wrap(&items, FilterKind::All, -1), FilterKind::Images);
+        assert_eq!(step_wrap(&items, FilterKind::Pinned, -1), FilterKind::All);
+        assert_eq!(step_wrap(&items, FilterKind::Code, 1), FilterKind::Pinned);
+    }
 
     #[test]
     fn never_skips_reload_when_returning_from_emoji_grid() {

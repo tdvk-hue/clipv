@@ -141,6 +141,11 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
   border-color: rgba(147, 197, 253, 0.52);
   color: #F8FAFC;
 }
+.dark-theme .filter-strip.tab-focused .filter-pill.active,
+.dark-theme .filter-strip.tab-focused .tag-chip.active {
+  border-color: rgba(147, 197, 253, 0.92);
+  box-shadow: 0 0 0 1px rgba(147, 197, 253, 0.45);
+}
 
 .dark-theme .clip-card {
   background-color: rgba(255, 255, 255, 0.04);
@@ -357,6 +362,11 @@ window.clipv-popup, window.clipv-popup > *, window.clipv-popup overlay > box:not
   background-color: rgba(37, 99, 235, 0.14);
   border-color: rgba(37, 99, 235, 0.40);
   color: #1D4ED8;
+}
+.light-theme .filter-strip.tab-focused .filter-pill.active,
+.light-theme .filter-strip.tab-focused .tag-chip.active {
+  border-color: rgba(37, 99, 235, 0.85);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.35);
 }
 
 .light-theme .clip-card {

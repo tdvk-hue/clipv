@@ -296,6 +296,12 @@ export default class ClipVBridge extends Extension {
                 return;
             if (!win.is_skip_taskbar())
                 win.hide_from_window_list();
+            // GNOME grows every new window out of the bottom centre of the
+            // screen. On this full-screen see-through window that made the
+            // panel fly in from there before settling where it belongs.
+            const actor = win.get_compositor_private();
+            if (actor)
+                Main.wm.skipNextEffect(actor);
             this._moveToAnchorMonitor(win);
             this._glass?.setWindow(win);
             Main.activateWindow(win, global.display.get_current_time_roundtrip());

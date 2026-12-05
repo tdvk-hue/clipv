@@ -102,18 +102,22 @@ esac
 KB="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/clipv/"
 KBS="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
 LIST=$(dconf read "$KBS" 2>/dev/null || echo "")
-if gnome-extensions info "$UUID" 2>/dev/null | grep -q "ACTIVE"; then
-    EXT_ACTIVE=1
+# Only treat the running extension as owning Super+V when GNOME Shell has
+# loaded the newer bridge (exposing GetAnchorRect alongside native
+# clipv-toggle-shortcut), not an older pre-relogin instance in memory.
+if gnome-extensions info "$UUID" 2>/dev/null | grep -q "ACTIVE" \
+    && busctl --user introspect local.ClipV.Shell /local/ClipV/Shell 2>/dev/null | grep -q "GetAnchorRect"; then
+    EXT_HANDLES_SHORTCUT=1
 else
-    EXT_ACTIVE=0
+    EXT_HANDLES_SHORTCUT=0
 fi
 case "$LIST" in
     *"$KB"*) HAVE_FALLBACK=1 ;;
     *) HAVE_FALLBACK=0 ;;
 esac
-# Once the extension is running and has already taken over Super+V (it removes
-# the fallback itself at login), re-adding the fallback would bind the key twice.
-if [ "$EXT_ACTIVE" = "1" ] && [ "$HAVE_FALLBACK" = "0" ]; then
+# Once the new extension is running and has already taken over Super+V (it
+# removes the fallback itself at login), re-adding the fallback would bind the key twice.
+if [ "$EXT_HANDLES_SHORTCUT" = "1" ] && [ "$HAVE_FALLBACK" = "0" ]; then
     echo "Super+V is already handled by the running ClipV extension"
 else
     dconf write "${KB}name" "'ClipV'"

@@ -20,8 +20,36 @@ pub fn format_rel_time(ts: u64) -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(ts);
+    format_rel_time_at(ts, now)
+}
+
+fn format_exact_local(ts: u64, now: u64) -> Option<String> {
+    let ts_i = i64::try_from(ts).ok()?;
+    let now_i = i64::try_from(now).ok()?;
+    let dt = glib::DateTime::from_unix_local(ts_i).ok()?;
+    let now_dt = glib::DateTime::from_unix_local(now_i).ok()?;
+    let fmt = if dt.year() == now_dt.year() && dt.day_of_year() == now_dt.day_of_year() {
+        "%H:%M"
+    } else if dt.year() == now_dt.year() {
+        "%b %-d %H:%M"
+    } else {
+        "%b %-d %Y %H:%M"
+    };
+    dt.format(fmt).ok().map(|s| s.to_string())
+}
+
+fn format_full_local(ts: u64) -> Option<String> {
+    let ts_i = i64::try_from(ts).ok()?;
+    glib::DateTime::from_unix_local(ts_i)
+        .ok()?
+        .format("%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|s| s.to_string())
+}
+
+fn format_rel_time_at(ts: u64, now: u64) -> String {
     let diff = now.saturating_sub(ts);
-    if diff < 60 {
+    let rel = if diff < 60 {
         "just now".into()
     } else if diff < 3600 {
         format!("{}m ago", diff / 60)
@@ -29,6 +57,10 @@ pub fn format_rel_time(ts: u64) -> String {
         format!("{}h ago", diff / 3600)
     } else {
         format!("{}d ago", diff / 86400)
+    };
+    match format_exact_local(ts, now) {
+        Some(exact) => format!("{rel} · {exact}"),
+        None => rel,
     }
 }
 
@@ -136,6 +168,9 @@ pub fn build_card(
         .build();
     meta_lbl.add_css_class("clip-meta");
     meta_lbl.set_valign(gtk::Align::Center);
+    if let Some(full) = format_full_local(item.used_at) {
+        meta_lbl.set_tooltip_text(Some(&full));
+    }
     top.append(&meta_lbl);
 
     // Quick actions (native symbolic icons)
@@ -644,4 +679,30 @@ pub fn demo_items() -> Vec<ClipItem> {
             tag: None,
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_rel_time_at;
+    use gtk::glib;
+
+    #[test]
+    fn format_rel_time_includes_exact_local_time() {
+        let now_dt = glib::DateTime::from_local(2026, 12, 5, 20, 53, 30.0).unwrap();
+        let now = now_dt.to_unix() as u64;
+
+        // Under 60s -> just now + HH:MM
+        assert_eq!(format_rel_time_at(now - 30, now), "just now · 20:53");
+        // Minutes -> Nm ago + HH:MM
+        assert_eq!(format_rel_time_at(now - 5 * 60, now), "5m ago · 20:48");
+        // Hours same day -> Nh ago + HH:MM
+        assert_eq!(format_rel_time_at(now - 3 * 3600, now), "3h ago · 17:53");
+        // Previous day -> Nd ago + date + HH:MM
+        let prev = format_rel_time_at(now - 86_400, now);
+        assert!(prev.starts_with("1d ago · "), "got: {prev}");
+        assert!(prev.contains("20:53"), "got: {prev}");
+        assert!(prev.contains('4'), "expected day 4 in {prev}");
+        // Huge timestamp falls back cleanly without panicking
+        assert_eq!(format_rel_time_at(u64::MAX, u64::MAX), "just now");
+    }
 }

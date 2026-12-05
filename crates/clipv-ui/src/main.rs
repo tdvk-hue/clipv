@@ -785,7 +785,10 @@ impl ClipVApp {
         let Ok(Reply::Item { item, image_file }) = c.call(&Request::GetItem { id }) else {
             return None;
         };
-        let tex = image_file.as_deref().and_then(|p| gdk::Texture::from_filename(p).ok());
+        let tex = image_file
+            .as_deref()
+            .filter(|p| image_is_safe_to_decode(p))
+            .and_then(|p| gdk::Texture::from_filename(p).ok());
         let me1 = Rc::clone(self);
         let me2 = Rc::clone(self);
         let me3 = Rc::clone(self);
@@ -1460,6 +1463,8 @@ impl ClipVApp {
 
         if let Some(img_path) = image_file {
             self.hide();
+            // After a paste the text cursor has moved; open fresh next time.
+            self.last_close.set(None);
             self.shell.paste_item(&item.mime, &img_path, true, auto_paste);
         } else if !force_plain {
             if let Some(html) = item.html.as_deref() {
@@ -1474,15 +1479,21 @@ impl ClipVApp {
                     .set_content(Some(&gdk::ContentProvider::new_union(&[html_prov, text_prov])));
                 WidgetExt::display(&self.win).sync();
                 self.hide();
+                // After a paste the text cursor has moved; open fresh next time.
+                self.last_close.set(None);
                 if !self.shell.refocus_and_paste(auto_paste) {
                     self.shell.paste_item("text/plain", &item.text, false, auto_paste);
                 }
                 return;
             }
             self.hide();
+            // After a paste the text cursor has moved; open fresh next time.
+            self.last_close.set(None);
             self.shell.paste_item(item.mime.as_str(), &item.text, false, auto_paste);
         } else {
             self.hide();
+            // After a paste the text cursor has moved; open fresh next time.
+            self.last_close.set(None);
             self.shell.paste_item("text/plain", &item.text, false, auto_paste);
         }
     }
@@ -1490,6 +1501,8 @@ impl ClipVApp {
     fn paste_raw_text(&self, text: &str) {
         let auto_paste = self.settings.borrow().auto_paste;
         self.hide();
+        // After a paste the text cursor has moved; open fresh next time.
+        self.last_close.set(None);
         self.shell.paste_item("text/plain", text, false, auto_paste);
     }
 
@@ -2199,7 +2212,20 @@ fn compute_cover_crop_and_size(
     Some((crop_x, crop_y, crop_w, crop_h, out_w, out_h))
 }
 
+/// A few bytes can declare a picture that needs gigabytes of memory to
+/// draw, so the declared size is checked before anything is decoded.
+fn image_is_safe_to_decode(path: &str) -> bool {
+    const MAX_PIXELS: i64 = 64_000_000;
+    match gdk_pixbuf::Pixbuf::file_info(path) {
+        Some((_, w, h)) => w > 0 && h > 0 && i64::from(w) * i64::from(h) <= MAX_PIXELS,
+        None => false,
+    }
+}
+
 fn decode_crisp_thumbnail(path: &str, target_w: i32, target_h: i32) -> Option<(Vec<u8>, i32, i32, i32, bool)> {
+    if !image_is_safe_to_decode(path) {
+        return None;
+    }
     let pb = gdk_pixbuf::Pixbuf::from_file(path).ok()?;
     let (cx, cy, cw, ch, ow, oh) =
         compute_cover_crop_and_size(pb.width(), pb.height(), target_w, target_h)?;

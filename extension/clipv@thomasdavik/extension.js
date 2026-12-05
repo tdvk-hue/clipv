@@ -20,6 +20,7 @@ const PREWARM_DELAY_S = 2;
 const CARET_STALE_US = 8_000_000;
 
 const MAX_TEXT_CHARS = 4_000_000;
+const MAX_IMAGE_BYTES = 100 * 1024 * 1024;
 
 const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp'];
 const TERMINAL_MARKERS = [
@@ -686,6 +687,10 @@ export default class ClipVBridge extends Extension {
                 return;
             const data = bytes.get_data();
             if (!data || data.length === 0)
+                return;
+            // Bigger than the largest size the app can be set to keep: do not
+            // even write it to the memory-backed folder.
+            if (data.length > MAX_IMAGE_BYTES)
                 return;
             const tmpPath = GLib.build_filenamev([
                 this._incomingDir,

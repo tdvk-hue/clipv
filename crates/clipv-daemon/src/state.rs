@@ -1,5 +1,5 @@
 use crate::keyring::{self, KeyState};
-use crate::store::{self, Key, Loaded, VAULT_VERSION, VaultSnapshot};
+use crate::store::{self, Key, Loaded};
 use clipv_proto::classify::{classify_text, image_dimensions, sanitize_display};
 use clipv_proto::ipc::{Reply, Request, runtime_dir};
 use clipv_proto::privacy::should_ignore_clip;
@@ -40,6 +40,25 @@ const LIST_TEXT_BYTES: usize = 4096;
 const OUTGOING_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const OUTGOING_KEEP_NEWEST: usize = 4;
 const DECRYPTED_EXTS: [&str; 5] = [".png", ".jpg", ".webp", ".gif", ".bmp"];
+/// Pictures claiming more pixels than this are not recorded: a few bytes can
+/// declare a picture that needs gigabytes of memory to draw.
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+/// Search looks at this much of each clip's text.
+const SEARCH_TEXT_BYTES: usize = 64 * 1024;
+
+/// The limits every settings value must stay within, whether it came from
+/// the app or from the settings file.
+fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
+    settings.max_age_days = settings.max_age_days.clamp(1, 3650);
+    settings.max_items = settings.max_items.max(10);
+    settings.max_image_mb = settings.max_image_mb.min(100);
+    settings.panel_opacity = if settings.panel_opacity.is_finite() {
+        settings.panel_opacity.clamp(0.3, 1.0)
+    } else {
+        AppSettings::default().panel_opacity
+    };
+    settings
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -264,12 +283,7 @@ impl State {
             return;
         }
         let Some(k) = &self.key else { return };
-        let snap = VaultSnapshot {
-            version: VAULT_VERSION,
-            next_id: self.next_id,
-            items: self.items.clone(),
-        };
-        if let Err(e) = store::save_vault(&self.data_dir.join("vault.enc"), k, &snap) {
+        if let Err(e) = store::save_items(&self.data_dir.join("vault.enc"), k, self.next_id, &self.items) {
             eprintln!("clipvd: could not save history: {e}");
         }
     }
@@ -325,6 +339,9 @@ impl State {
             self.gc_blobs();
             self.persist();
         }
+        // Saved history was merged in and clips were renumbered: every open
+        // window must reload instead of acting on the old numbers.
+        self.revision += 1;
     }
 
     fn try_refresh_key(&mut self) {
@@ -345,18 +362,19 @@ impl State {
     }
 
     fn gc_blobs(&self) {
-        if self.key.is_none() || !self.vault_loaded {
-            return;
+        let mut live: HashSet<String> = HashSet::new();
+        for it in &self.items {
+            if let ClipKind::Image { blob_id, .. } = &it.kind {
+                live.insert(blob_id.clone());
+            } else if it.text.len() > store::EXTERNAL_TEXT_BYTES {
+                live.insert(store::text_blob_id(&it.hash));
+            }
         }
-        let live: HashSet<&str> = self
-            .items
-            .iter()
-            .filter_map(|it| match &it.kind {
-                ClipKind::Image { blob_id, .. } => Some(blob_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        if let Ok(entries) = fs::read_dir(self.data_dir.join("blobs")) {
+        // Encrypted files are only tidied when the saved history is loaded;
+        // otherwise they may belong to clips we cannot see yet.
+        let tidy_encrypted = self.key.is_some() && self.vault_loaded;
+        let encrypted = if tidy_encrypted { fs::read_dir(self.data_dir.join("blobs")).ok() } else { None };
+        if let Some(entries) = encrypted {
             for ent in entries.flatten() {
                 let name = ent.file_name();
                 let name = name.to_string_lossy();
@@ -482,6 +500,9 @@ impl State {
             }
 
             let (width, height) = image_dimensions(&mime, &bytes);
+            if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+                return Reply::Pushed { id: None, ignored: true };
+            }
             if let Some(k) = &self.key {
                 let blob_path = self.data_dir.join("blobs").join(format!("{hash}.enc"));
                 if let Err(e) = store::save_blob(&blob_path, k, &bytes) {
@@ -544,9 +565,8 @@ impl State {
             if !source_app.is_empty() {
                 existing.source_app = sanitize_display(&source_app);
             }
-            if html.is_some() {
-                existing.html = html;
-            }
+            // The newest copy decides: a plain copy drops older formatting.
+            existing.html = html;
             let id = existing.id;
             self.revision += 1;
             self.persist();
@@ -659,7 +679,7 @@ impl State {
         if tokens.is_empty() {
             return Some(if item.pinned { 100 } else { 0 });
         }
-        let hay_text = normalize_fold(&item.text);
+        let hay_text = normalize_fold(truncate_at_char_boundary(&item.text, SEARCH_TEXT_BYTES));
         let hay_prev = normalize_fold(&item.preview);
         let hay_app = normalize_fold(&item.source_app);
         let hay_tag = item.tag.map(|t| t.label().to_ascii_lowercase()).unwrap_or_default();
@@ -699,6 +719,7 @@ impl State {
             Request::Ping => Reply::Pong,
             Request::Subscribe => Reply::Changed { version: self.revision },
             Request::Status => {
+                self.try_refresh_key();
                 self.prune_expired();
                 let pinned_count = self.items.iter().filter(|i| i.pinned).count();
                 let blob_count = self
@@ -718,15 +739,7 @@ impl State {
             }
             Request::GetSettings => Reply::Settings(self.settings.clone()),
             Request::UpdateSettings { settings } => {
-                let mut settings = settings;
-                settings.max_age_days = settings.max_age_days.clamp(1, 3650);
-                settings.max_items = settings.max_items.max(10);
-                settings.max_image_mb = settings.max_image_mb.min(100);
-                settings.panel_opacity = if settings.panel_opacity.is_finite() {
-                    settings.panel_opacity.clamp(0.3, 1.0)
-                } else {
-                    AppSettings::default().panel_opacity
-                };
+                let settings = sanitize_settings(settings);
                 if settings == self.settings {
                     return Reply::Settings(settings);
                 }
@@ -743,6 +756,9 @@ impl State {
                 self.push_clip(mime, text, html, image_path, source_app, sensitive)
             }
             Request::List { query, filter, limit } => {
+                // Once the keyring unlocks, saved history shows up when the
+                // window is opened, not only after the next copy.
+                self.try_refresh_key();
                 self.prune_expired();
                 let norm = normalize_fold(query.trim());
                 let tokens: Vec<String> = norm.split_whitespace().map(str::to_string).collect();
@@ -909,10 +925,33 @@ impl State {
 
 fn load_settings(config_dir: &PathBuf) -> AppSettings {
     let p = config_dir.join("settings.json");
-    match fs::read(&p) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => AppSettings::default(),
+    let Ok(bytes) = fs::read(&p) else {
+        return AppSettings::default();
+    };
+    if let Ok(s) = serde_json::from_slice::<AppSettings>(&bytes) {
+        return sanitize_settings(s);
     }
+    // One value is wrong. Keep every value that is fine instead of throwing
+    // the whole file away (which would switch "pause" off again).
+    let mut good = match serde_json::to_value(AppSettings::default()) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => return AppSettings::default(),
+    };
+    if let Ok(serde_json::Value::Object(file)) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        for (k, v) in file {
+            if !good.contains_key(&k) {
+                continue;
+            }
+            let previous = good.insert(k.clone(), v);
+            if serde_json::from_value::<AppSettings>(serde_json::Value::Object(good.clone())).is_err() {
+                eprintln!("clipvd: ignoring invalid setting {k:?}");
+                if let Some(prev) = previous {
+                    good.insert(k, prev);
+                }
+            }
+        }
+    }
+    sanitize_settings(serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default())
 }
 
 fn save_settings(config_dir: &PathBuf, settings: &AppSettings) {
@@ -1600,6 +1639,7 @@ mod tests {
     /// Every small change rewrites and re-encrypts the whole history while
     /// holding the lock the window waits on. Run with --release.
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "timing test: run with --release")]
     fn qa2_small_changes_must_stay_fast_with_large_clips_in_history() {
         let d = tempfile::tempdir().unwrap();
         let c = tempfile::tempdir().unwrap();
@@ -1621,5 +1661,35 @@ mod tests {
             pin_ms < 150 && search_ms < 150,
             "with 16 large clips (64 MB): pinning one small clip took {pin_ms} ms, one search keystroke took {search_ms} ms"
         );
+    }
+
+    /// Long texts live in their own encrypted file; they must come back
+    /// whole after a restart and be cleaned up when the clip is deleted.
+    #[test]
+    fn long_text_survives_restart_and_is_removed_with_its_clip() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let key_bytes = [9u8; 32];
+        let long = format!("canary-start {} canary-end", "æøå lorem ".repeat(20_000));
+        let id = {
+            let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::from_bytes(&key_bytes).unwrap());
+            qa2_push_text(&mut st, "short one", None);
+            qa2_push_text(&mut st, &long, None)
+        };
+        let vault_len = fs::metadata(d.path().join("vault.enc")).unwrap().len();
+        assert!(vault_len < 8 * 1024, "vault still carries the long text ({vault_len} bytes)");
+        for ent in fs::read_dir(d.path().join("blobs")).unwrap().flatten() {
+            let raw = fs::read(ent.path()).unwrap();
+            assert!(!raw.windows(12).any(|w| w == b"canary-start"), "long text stored unencrypted");
+        }
+
+        let mut st = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
+        st.unlock_with_key(Key::from_bytes(&key_bytes).unwrap());
+        let Reply::Item { item, .. } = st.handle(Request::GetItem { id }) else { panic!() };
+        assert_eq!(item.text, long);
+
+        st.handle(Request::Delete { id });
+        assert_eq!(fs::read_dir(d.path().join("blobs")).unwrap().count(), 0, "long text file left behind");
     }
 }

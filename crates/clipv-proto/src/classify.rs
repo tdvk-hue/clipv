@@ -372,7 +372,8 @@ pub fn parse_link(input: &str) -> Option<ClipKind> {
     let rest = s
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))?;
-    let (authority, path) = match rest.find(['/', '?', '#']) {
+    // Browsers read `\\` as `/` in web addresses, so it ends the host too.
+    let (authority, path) = match rest.find(['/', '?', '#', '\\']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };

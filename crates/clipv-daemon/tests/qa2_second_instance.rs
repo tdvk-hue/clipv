@@ -51,6 +51,7 @@ fn wait_until(mut f: impl FnMut() -> bool) -> bool {
 /// Running bare `clipvd` while the service is already up (an easy slip, since
 /// `clipvd doctor` is the documented check) must not take the service offline.
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the debug-only test key")]
 fn qa2_second_clipvd_must_not_knock_the_running_service_offline() {
     let root = tempfile::tempdir().unwrap();
     let _first = spawn(root.path());

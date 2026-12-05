@@ -84,8 +84,85 @@ pub fn decrypt_with_aad(key: &Key, aad: &[u8; 4], data: &[u8]) -> Option<Zeroizi
         .map(Zeroizing::new)
 }
 
+/// Text clips larger than this are kept in their own encrypted file next to
+/// the vault, so the vault itself stays small and every pin, tag or new copy
+/// does not have to re-encrypt megabytes of old text.
+pub const EXTERNAL_TEXT_BYTES: usize = 64 * 1024;
+
+pub fn text_blob_id(hash: &str) -> String {
+    format!("t-{hash}")
+}
+
+fn blobs_dir(vault_path: &Path) -> std::path::PathBuf {
+    vault_path.parent().unwrap_or(Path::new(".")).join("blobs")
+}
+
+#[derive(Serialize)]
+struct StoredItemRef<'a> {
+    #[serde(flatten)]
+    item: std::borrow::Cow<'a, ClipItem>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_ext: bool,
+}
+
+#[derive(Serialize)]
+struct StoredSnapshotRef<'a> {
+    version: u32,
+    next_id: u64,
+    items: Vec<StoredItemRef<'a>>,
+}
+
+#[derive(Deserialize)]
+struct StoredItem {
+    #[serde(flatten)]
+    item: ClipItem,
+    #[serde(default)]
+    text_ext: bool,
+}
+
+#[derive(Deserialize)]
+struct StoredSnapshot {
+    version: u32,
+    next_id: u64,
+    items: Vec<StoredItem>,
+}
+
+#[cfg(test)]
 pub fn save_vault(path: &Path, key: &Key, snap: &VaultSnapshot) -> io::Result<()> {
-    let mut plain = serde_json::to_vec(snap).map_err(io::Error::other)?;
+    save_items(path, key, snap.next_id, &snap.items)
+}
+
+pub fn save_items(path: &Path, key: &Key, next_id: u64, items: &[ClipItem]) -> io::Result<()> {
+    let blobs = blobs_dir(path);
+    let mut stored = Vec::with_capacity(items.len());
+    for it in items {
+        if it.text.len() > EXTERNAL_TEXT_BYTES {
+            let blob_path = blobs.join(format!("{}.enc", text_blob_id(&it.hash)));
+            // Named after the text's own hash, so an existing file is already right.
+            if !blob_path.exists() {
+                save_blob(&blob_path, key, it.text.as_bytes())?;
+            }
+            let slim = ClipItem {
+                id: it.id,
+                hash: it.hash.clone(),
+                kind: it.kind.clone(),
+                text: String::new(),
+                preview: it.preview.clone(),
+                html: it.html.clone(),
+                mime: it.mime.clone(),
+                source_app: it.source_app.clone(),
+                created_at: it.created_at,
+                used_at: it.used_at,
+                pinned: it.pinned,
+                tag: it.tag,
+            };
+            stored.push(StoredItemRef { item: std::borrow::Cow::Owned(slim), text_ext: true });
+        } else {
+            stored.push(StoredItemRef { item: std::borrow::Cow::Borrowed(it), text_ext: false });
+        }
+    }
+    let snap = StoredSnapshotRef { version: VAULT_VERSION, next_id, items: stored };
+    let mut plain = serde_json::to_vec(&snap).map_err(io::Error::other)?;
     let enc = encrypt_with_aad(key, MAGIC, &plain);
     plain.zeroize();
     write_private(path, &enc)
@@ -106,10 +183,27 @@ pub fn load_vault(path: &Path, key: &Key) -> Loaded {
     let Some(plain) = decrypt_with_aad(key, MAGIC, &data) else {
         return Loaded::Unreadable;
     };
-    match serde_json::from_slice::<VaultSnapshot>(&plain) {
-        Ok(s) if s.version == VAULT_VERSION => Loaded::Ok(s),
-        _ => Loaded::Unreadable,
+    let stored = match serde_json::from_slice::<StoredSnapshot>(&plain) {
+        Ok(s) if s.version == VAULT_VERSION => s,
+        _ => return Loaded::Unreadable,
+    };
+    let blobs = blobs_dir(path);
+    let mut items = Vec::with_capacity(stored.items.len());
+    for StoredItem { mut item, text_ext } in stored.items {
+        if text_ext {
+            let blob_path = blobs.join(format!("{}.enc", text_blob_id(&item.hash)));
+            match load_blob(&blob_path, key).and_then(|b| String::from_utf8(b.to_vec()).ok()) {
+                Some(text) => item.text = text,
+                None => {
+                    // The long text is gone; keep the clip with what is left of it.
+                    eprintln!("clipvd: long text of clip {} could not be read; keeping its preview", item.id);
+                    item.text = item.preview.clone();
+                }
+            }
+        }
+        items.push(item);
     }
+    Loaded::Ok(VaultSnapshot { version: stored.version, next_id: stored.next_id, items })
 }
 
 pub fn save_blob(path: &Path, key: &Key, plain_bytes: &[u8]) -> io::Result<()> {

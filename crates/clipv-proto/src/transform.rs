@@ -81,7 +81,7 @@ fn to_title_case(input: &str) -> String {
 
 const TRACKING_KEYS: &[&str] = &[
     "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "mc_cid", "mc_eid",
-    "igshid", "igsh", "si", "ref", "ref_src", "ref_url", "spm", "yclid", "_hsenc", "_hsmi",
+    "igshid", "igsh", "si", "ref_src", "ref_url", "spm", "yclid", "_hsenc", "_hsmi",
 ];
 
 fn is_tracking_param(key: &str) -> bool {

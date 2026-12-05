@@ -65,6 +65,14 @@ pub fn serve() -> io::Result<()> {
     let _ = fs::set_permissions(&rdir, fs::Permissions::from_mode(0o700));
 
     let sock = socket_path();
+    // Another clipvd already answering here? Then leave it alone: taking its
+    // socket would cut it off from the desktop without stopping it.
+    if UnixStream::connect(&sock).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "already running (use `clipvd doctor` to check it)",
+        ));
+    }
     let _ = fs::remove_file(&sock);
 
     let listener = UnixListener::bind(&sock)?;

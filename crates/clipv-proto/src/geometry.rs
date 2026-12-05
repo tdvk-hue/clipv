@@ -43,13 +43,33 @@ pub fn scale_anchor_to_window(anchor: AnchorPos, win_w: i32, win_h: i32) -> Anch
         mon_y: anchor.mon_y,
         mon_w: win_w,
         mon_h: win_h,
+        caret_h: (anchor.caret_h as f64 * sy).round() as i32,
         source: anchor.source,
     }
 }
 
+/// Line height assumed when the shell could not tell us how tall the caret is.
+const FALLBACK_CARET_H: i32 = 28;
+/// Breathing room between the text line (or pointer) and the panel.
+const CARET_GAP: i32 = 14;
+const POINTER_GAP_X: i32 = 16;
+const POINTER_GAP_ABOVE: i32 = 42;
+/// Height of the strip at the bottom of the screen where chat and message
+/// boxes usually live; the panel never opens on top of it for a pointer.
+const BOTTOM_INPUT_ZONE: i32 = 300;
+
 /// Computes `(x, y)` coordinates *relative to the active work area's top-left*
 /// so the floating panel opens right beside the cursor or caret while staying
 /// strictly inside `[margin, mon_w - panel_w - margin]`.
+///
+/// Rules, in order:
+/// - **Caret** (`anchor.y` is the bottom of the text line, `caret_h` its height):
+///   just below the line, else just above it, else beside it (right first,
+///   because what was just typed sits to the left). The line being typed is
+///   only ever covered when the screen is too small for all four.
+/// - **Pointer:** beside the pointer with the panel top at eye level. If that
+///   would press the panel against the bottom edge, or the pointer is in the
+///   bottom input-box zone, it opens above the pointer instead.
 pub fn compute_popup_pos(
     anchor: AnchorPos,
     mode: AnchorMode,
@@ -71,38 +91,47 @@ pub fn compute_popup_pos(
     let local_x = anchor.x - anchor.mon_x;
     let local_y = anchor.y - anchor.mon_y;
 
-    let (x, y) = if anchor.source == AnchorSource::Pointer && mode != AnchorMode::Center {
-        let gap = 16;
-        let x = if local_x + gap + panel_w + margin <= mon_w {
-            local_x + gap
+    let (x, y) = if anchor.source == AnchorSource::Pointer {
+        let x = if local_x + POINTER_GAP_X + panel_w + margin <= mon_w {
+            local_x + POINTER_GAP_X
         } else {
-            local_x - panel_w - gap
+            local_x - panel_w - POINTER_GAP_X
         };
-        // When pointer is in the bottom input-box zone, open cleanly above the box
-        // instead of burying it; otherwise align eye-level beside cursor.
-        let above_y = local_y - panel_h - 42;
-        let y = if local_y > mon_h - 300 && above_y >= margin {
+        let eye_y = local_y - 24;
+        let above_y = local_y - panel_h - POINTER_GAP_ABOVE;
+        let in_bottom_zone = local_y > mon_h - BOTTOM_INPUT_ZONE;
+        let y = if !in_bottom_zone && eye_y <= max_y {
+            eye_y
+        } else if above_y >= margin {
             above_y
         } else {
-            local_y - 24
+            eye_y
         };
         (x, y)
     } else {
-        // Caret: prefer just below typed line, then cleanly above, then beside if mid-screen.
-        let below_y = local_y + 14;
-        let above_y = local_y - panel_h - 42;
-        if below_y + panel_h + margin <= mon_h {
+        let caret_h = if anchor.caret_h > 0 {
+            anchor.caret_h.min(panel_h)
+        } else {
+            FALLBACK_CARET_H
+        };
+        let line_top = local_y - caret_h;
+        let below_y = local_y + CARET_GAP;
+        let above_y = line_top - CARET_GAP - panel_h;
+        let right_x = local_x + 20;
+        let left_x = local_x - panel_w - 20;
+        if below_y <= max_y {
             (local_x, below_y)
         } else if above_y >= margin {
             (local_x, above_y)
+        } else if right_x <= max_x {
+            (right_x, local_y - panel_h / 3)
+        } else if left_x >= margin {
+            (left_x, local_y - panel_h / 3)
+        } else if mon_h - local_y >= line_top {
+            // Nothing fits cleanly: take the roomier side of the line.
+            (local_x, below_y)
         } else {
-            let side_gap = 20;
-            let x = if local_x + side_gap + panel_w + margin <= mon_w {
-                local_x + side_gap
-            } else {
-                local_x - panel_w - side_gap
-            };
-            (x, local_y - panel_h / 3)
+            (local_x, above_y)
         }
     };
 
@@ -122,6 +151,7 @@ mod tests {
             mon_y,
             mon_w: 1920,
             mon_h: 1080,
+            caret_h: 0,
             source,
         }
     }
@@ -181,6 +211,83 @@ mod tests {
     }
 
     #[test]
+    fn pointer_never_buries_the_bottom_of_the_screen_when_it_can_open_above() {
+        let (pw, ph, m) = (448, 626, 14);
+        // 1080 tall: eye level fits down to y = 464.
+        assert_eq!(
+            compute_popup_pos(anchor(500, 464, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
+            (516, 440)
+        );
+        // 465..681: neither eye level nor above fits; stays beside the pointer.
+        assert_eq!(
+            compute_popup_pos(anchor(500, 600, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
+            (516, 440)
+        );
+        // From 682 on, above fits: use it instead of pressing against the bottom edge.
+        assert_eq!(
+            compute_popup_pos(anchor(500, 700, 0, 0, AnchorSource::Pointer), AnchorMode::Smart, pw, ph, m),
+            (516, 700 - 626 - 42)
+        );
+        // Tall work area, pointer just above a chat composer: opens above, composer stays clear.
+        let mut tall = anchor(1300, 1332, 0, 32, AnchorSource::Pointer);
+        tall.mon_w = 3072;
+        tall.mon_h = 1662;
+        let (_, y) = compute_popup_pos(tall, AnchorMode::Smart, pw, ph, m);
+        assert_eq!(y, 1300 - 626 - 42);
+        assert!(y + ph < 1300);
+    }
+
+    #[test]
+    fn caret_line_is_never_covered_whatever_the_text_size() {
+        let (pw, ph, m) = (448, 626, 14);
+        for caret_h in [0, 18, 24, 40, 64, 120] {
+            for y in (40..=1080).step_by(7) {
+                for x in [0, 300, 960, 1500, 1919] {
+                    let mut a = anchor(x, y, 0, 0, AnchorSource::Caret);
+                    a.caret_h = caret_h;
+                    let (px, py) = compute_popup_pos(a, AnchorMode::Smart, pw, ph, m);
+                    assert!(px >= m && px + pw <= 1920 - m, "x off screen at {x},{y}");
+                    assert!(py >= m && py + ph <= 1080 - m, "y off screen at {x},{y}");
+                    let h = if caret_h > 0 { caret_h } else { 28 };
+                    let (top, bottom) = (y - h, y);
+                    let clear_vertically = py >= bottom || py + ph <= top;
+                    let clear_sideways = px > x || px + pw < x;
+                    assert!(
+                        clear_vertically || clear_sideways,
+                        "panel ({px},{py}) covers caret at ({x},{y}) h={caret_h}"
+                    );
+                }
+            }
+        }
+        // Big text: the gap above matches the gap below.
+        let mut big = anchor(500, 1000, 0, 0, AnchorSource::Caret);
+        big.caret_h = 60;
+        assert_eq!(compute_popup_pos(big, AnchorMode::Smart, pw, ph, m), (500, 1000 - 60 - 14 - 626));
+    }
+
+    #[test]
+    fn pointer_panel_stays_on_screen_everywhere() {
+        let (pw, ph, m) = (448, 626, 14);
+        for (w, h) in [(1920, 1080), (3072, 1662), (1536, 864), (1280, 720)] {
+            for y in (0..=h).step_by(9) {
+                for x in (0..=w).step_by(61) {
+                    let mut a = anchor(x, y, 0, 0, AnchorSource::Pointer);
+                    a.mon_w = w;
+                    a.mon_h = h;
+                    let (px, py) = compute_popup_pos(a, AnchorMode::Smart, pw, ph, m);
+                    assert!(px >= m && px + pw <= w - m, "x off screen at {x},{y} on {w}x{h}");
+                    assert!(py >= m && py + ph <= h - m, "y off screen at {x},{y} on {w}x{h}");
+                    // The pointer itself is never under the panel.
+                    assert!(
+                        x < px || x >= px + pw || y < py || y >= py + ph,
+                        "panel ({px},{py}) covers pointer at ({x},{y}) on {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scales_anchor_when_window_size_differs() {
         let a = AnchorPos {
             x: 1920,
@@ -189,6 +296,7 @@ mod tests {
             mon_y: 0,
             mon_w: 3840,
             mon_h: 2160,
+            caret_h: 0,
             source: AnchorSource::Pointer,
         };
         let s = scale_anchor_to_window(a, 3072, 1728);
@@ -208,6 +316,7 @@ mod tests {
             mon_y: 32,
             mon_w: 3072,
             mon_h: 1662,
+            caret_h: 0,
             source: AnchorSource::Caret,
         }));
         // (0, 0) bogus caret with mon_y = 0
@@ -218,6 +327,7 @@ mod tests {
             mon_y: 0,
             mon_w: 1920,
             mon_h: 1080,
+            caret_h: 0,
             source: AnchorSource::Caret,
         }));
         // Valid caret inside work area
@@ -228,6 +338,7 @@ mod tests {
             mon_y: 32,
             mon_w: 3072,
             mon_h: 1662,
+            caret_h: 0,
             source: AnchorSource::Caret,
         }));
         // Caret outside monitor bounds
@@ -238,6 +349,7 @@ mod tests {
             mon_y: 32,
             mon_w: 3072,
             mon_h: 1662,
+            caret_h: 0,
             source: AnchorSource::Caret,
         }));
         // Valid pointer
@@ -248,6 +360,7 @@ mod tests {
             mon_y: 32,
             mon_w: 3072,
             mon_h: 1662,
+            caret_h: 0,
             source: AnchorSource::Pointer,
         }));
     }

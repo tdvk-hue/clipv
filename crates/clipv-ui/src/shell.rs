@@ -27,35 +27,42 @@ impl ShellBridge {
             }
             return None;
         };
-        let reply = match bus.call_sync(
-            Some(BUS),
-            PATH,
-            BUS,
-            "GetAnchor",
-            None,
-            Some(glib::VariantTy::new("(iiiiiiis)").unwrap()),
-            gio::DBusCallFlags::NO_AUTO_START,
-            800,
-            gio::Cancellable::NONE,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                if std::env::var_os("CLIPV_DEBUG").is_some() {
-                    eprintln!("clipv-ui: GetAnchor D-Bus failed: {e}");
-                }
-                return None;
-            }
+        let call = |method: &str, ty: &str| {
+            bus.call_sync(
+                Some(BUS),
+                PATH,
+                BUS,
+                method,
+                None,
+                Some(glib::VariantTy::new(ty).unwrap()),
+                gio::DBusCallFlags::NO_AUTO_START,
+                800,
+                gio::Cancellable::NONE,
+            )
         };
-        let Some((x, y, mon_x, mon_y, mon_w, mon_h, scale, src)) =
-            reply.get::<(i32, i32, i32, i32, i32, i32, i32, String)>()
-        else {
-            if std::env::var_os("CLIPV_DEBUG").is_some() {
-                eprintln!("clipv-ui: GetAnchor tuple decode failed: {reply:?}");
-            }
-            return None;
+        // Newer shell helper also reports how tall the text line is. A helper
+        // loaded before an update only knows the older call.
+        let (x, y, caret_h, mon_x, mon_y, mon_w, mon_h, scale, src) = match call("GetAnchorRect", "(iiiiiiiis)") {
+            Ok(r) => match r.get::<(i32, i32, i32, i32, i32, i32, i32, i32, String)>() {
+                Some(t) => t,
+                None => return None,
+            },
+            Err(e) if e.matches(gio::IOErrorEnum::TimedOut) => return None,
+            Err(_) => match call("GetAnchor", "(iiiiiiis)") {
+                Ok(r) => match r.get::<(i32, i32, i32, i32, i32, i32, i32, String)>() {
+                    Some((x, y, mx, my, mw, mh, sc, src)) => (x, y, 0, mx, my, mw, mh, sc, src),
+                    None => return None,
+                },
+                Err(e) => {
+                    if std::env::var_os("CLIPV_DEBUG").is_some() {
+                        eprintln!("clipv-ui: GetAnchor D-Bus failed: {e}");
+                    }
+                    return None;
+                }
+            },
         };
         if std::env::var_os("CLIPV_DEBUG").is_some() {
-            eprintln!("clipv-ui: GetAnchor => x={x} y={y} mon=({mon_x},{mon_y} {mon_w}x{mon_h}) scale={scale} src={src}");
+            eprintln!("clipv-ui: GetAnchor => x={x} y={y} caret_h={caret_h} mon=({mon_x},{mon_y} {mon_w}x{mon_h}) scale={scale} src={src}");
         }
         let source = match src.as_str() {
             "caret" => AnchorSource::Caret,
@@ -69,6 +76,7 @@ impl ShellBridge {
             mon_y,
             mon_w,
             mon_h,
+            caret_h: caret_h.max(0),
             source,
         })
     }

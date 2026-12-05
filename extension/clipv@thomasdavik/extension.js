@@ -40,6 +40,17 @@ const IFACE = `
       <arg type="i" direction="out" name="scale"/>
       <arg type="s" direction="out" name="source"/>
     </method>
+    <method name="GetAnchorRect">
+      <arg type="i" direction="out" name="x"/>
+      <arg type="i" direction="out" name="y"/>
+      <arg type="i" direction="out" name="caret_h"/>
+      <arg type="i" direction="out" name="mon_x"/>
+      <arg type="i" direction="out" name="mon_y"/>
+      <arg type="i" direction="out" name="mon_w"/>
+      <arg type="i" direction="out" name="mon_h"/>
+      <arg type="i" direction="out" name="scale"/>
+      <arg type="s" direction="out" name="source"/>
+    </method>
     <method name="SetGlass">
       <arg type="a(dddddd)" direction="in" name="panes"/>
     </method>
@@ -285,11 +296,26 @@ export default class ClipVBridge extends Extension {
                 return;
             if (!win.is_skip_taskbar())
                 win.hide_from_window_list();
+            this._moveToAnchorMonitor(win);
             this._glass?.setWindow(win);
             Main.activateWindow(win, global.display.get_current_time_roundtrip());
         };
         win.connectObject('notify::wm-class', check, 'notify::gtk-application-id', check, this);
         check();
+    }
+
+    // With two screens, the popup must open on the screen its anchor is on,
+    // or the position worked out for that screen lands on the wrong one.
+    _moveToAnchorMonitor(win) {
+        const idx = this._anchorMonIdx;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= Main.layoutManager.monitors.length)
+            return;
+        if (GLib.get_monotonic_time() - (this._anchorUs ?? 0) > 2_000_000)
+            return;
+        try {
+            if (win.get_monitor() !== idx)
+                win.move_to_monitor(idx);
+        } catch { /* window went away */ }
     }
 
     _getNameOwner(name) {
@@ -373,13 +399,14 @@ export default class ClipVBridge extends Extension {
                 return null;
         }
 
-        return {x: Math.round(x), y: Math.round(y + Math.max(h || 0, 18))};
+        const lineH = Math.max(h || 0, 18);
+        return {x: Math.round(x), y: Math.round(y + lineH), h: Math.round(lineH)};
     }
 
-    async GetAnchorAsync(_params, invocation) {
-        if (!await this._ensureAllowed(invocation))
-            return;
-
+    // Where the popup should open: the text caret if the focused app reports
+    // one, otherwise the pointer. `y` is the bottom of the text line and `h`
+    // its height (0 for a pointer), in the same coordinates as the work area.
+    _resolveAnchor() {
         const curFocus = global.display.focus_window;
         const curFocusId = curFocus?.get_gtk_application_id?.() ?? curFocus?.get_wm_class?.() ?? '';
         if (curFocus && curFocusId !== UI_APP_ID)
@@ -387,10 +414,11 @@ export default class ClipVBridge extends Extension {
 
         const focusWin = this._lastFocusWin ?? curFocus;
         const caret = this._resolveCaret(focusWin);
-        let x, y, source;
+        let x, y, h = 0, source;
         if (caret) {
             x = caret.x;
             y = caret.y;
+            h = caret.h;
             source = 'caret';
         } else {
             const [px, py] = global.get_pointer();
@@ -408,11 +436,30 @@ export default class ClipVBridge extends Extension {
                 break;
             }
         }
+        // Remembered so the popup window is put on the same screen as the anchor.
+        this._anchorMonIdx = monIdx;
+        this._anchorUs = GLib.get_monotonic_time();
+
         const work = Main.layoutManager.getWorkAreaForMonitor(monIdx);
         const scale = Math.round(global.display.get_monitor_scale(monIdx) * 100);
+        return {x, y, h, work, scale, source};
+    }
 
+    async GetAnchorAsync(_params, invocation) {
+        if (!await this._ensureAllowed(invocation))
+            return;
+        const {x, y, work, scale, source} = this._resolveAnchor();
         invocation.return_value(new GLib.Variant('(iiiiiiis)', [
             x, y, work.x, work.y, work.width, work.height, scale, source,
+        ]));
+    }
+
+    async GetAnchorRectAsync(_params, invocation) {
+        if (!await this._ensureAllowed(invocation))
+            return;
+        const {x, y, h, work, scale, source} = this._resolveAnchor();
+        invocation.return_value(new GLib.Variant('(iiiiiiiis)', [
+            x, y, h, work.x, work.y, work.width, work.height, scale, source,
         ]));
     }
 

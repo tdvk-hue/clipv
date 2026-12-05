@@ -163,6 +163,9 @@ pub struct AnchorPos {
     pub mon_y: i32,
     pub mon_w: i32,
     pub mon_h: i32,
+    /// Height of the text line at a caret anchor; 0 when unknown.
+    #[serde(default)]
+    pub caret_h: i32,
     pub source: AnchorSource,
 }
 

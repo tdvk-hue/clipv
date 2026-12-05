@@ -898,6 +898,7 @@ impl ClipVApp {
             mon_y: 0,
             mon_w: ww,
             mon_h: wh,
+            caret_h: 0,
             source: AnchorSource::Pointer,
         };
         let (nx, ny) = compute_popup_pos(ptr_anchor, AnchorMode::Pointer, PANEL_W, PANEL_H, MARGIN);
@@ -941,6 +942,7 @@ impl ClipVApp {
                 mon_y: 0,
                 mon_w: mw,
                 mon_h: mh,
+                caret_h: 0,
                 source: AnchorSource::Center,
             })
         } else if mode == AnchorMode::Pointer {

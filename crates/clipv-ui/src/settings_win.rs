@@ -178,6 +178,28 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     paste_row.append(&paste_sw);
     beh_group.append(&paste_row);
 
+    let pin_top_row = pref_row(
+        "Pin items to top",
+        Some("Keep pinned clips at the top of All instead of only in Pinned"),
+        true,
+    );
+    let pin_top_sw = gtk::Switch::builder()
+        .active(state.borrow().pin_to_top)
+        .valign(gtk::Align::Center)
+        .build();
+    pin_top_sw.add_css_class("clipv-switch");
+    {
+        let st = Rc::clone(&state);
+        let save = Rc::clone(&cb.on_save);
+        pin_top_sw.connect_state_set(move |_, active| {
+            st.borrow_mut().pin_to_top = active;
+            save(st.borrow().clone());
+            gtk::glib::Propagation::Proceed
+        });
+    }
+    pin_top_row.append(&pin_top_sw);
+    beh_group.append(&pin_top_row);
+
     let ret_block = gtk::Box::new(gtk::Orientation::Vertical, 6);
     ret_block.add_css_class("pref-row");
     ret_block.add_css_class("pref-row-sep");

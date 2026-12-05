@@ -206,6 +206,7 @@ pub enum RetentionMode {
 pub struct AppSettings {
     pub theme: ThemeMode,
     pub auto_paste: bool,
+    pub pin_to_top: bool,
     pub anchor_mode: AnchorMode,
     pub retention_mode: RetentionMode,
     pub max_age_days: u32,
@@ -222,6 +223,7 @@ impl Default for AppSettings {
         Self {
             theme: ThemeMode::System,
             auto_paste: true,
+            pin_to_top: false,
             anchor_mode: AnchorMode::Smart,
             retention_mode: RetentionMode::Age,
             max_age_days: 30,

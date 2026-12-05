@@ -686,9 +686,9 @@ impl State {
         }
     }
 
-    fn score_item(item: &ClipItem, tokens: &[String]) -> Option<i32> {
+    fn score_item(item: &ClipItem, tokens: &[String], pin_to_top: bool) -> Option<i32> {
         if tokens.is_empty() {
-            return Some(if item.pinned { 100 } else { 0 });
+            return Some(if pin_to_top && item.pinned { 100 } else { 0 });
         }
         let hay_text = normalize_fold(truncate_at_char_boundary(&item.text, SEARCH_TEXT_BYTES));
         let hay_prev = normalize_fold(&item.preview);
@@ -704,7 +704,7 @@ impl State {
             ClipKind::Text { .. } => "text".into(),
         };
 
-        let mut score = if item.pinned { 25 } else { 0 };
+        let mut score = if pin_to_top && item.pinned { 25 } else { 0 };
         for tok in tokens {
             let best = [
                 fuzzy_token_score(&hay_prev, tok).map(|s| s + 20),
@@ -754,6 +754,7 @@ impl State {
                 if settings == self.settings {
                     return Reply::Settings(settings);
                 }
+                let order_changed = settings.pin_to_top != self.settings.pin_to_top;
                 self.settings = settings;
                 save_settings(&self.config_dir, &self.settings);
                 // Only rewrite the vault when the new limits actually removed clips.
@@ -762,6 +763,8 @@ impl State {
                     if self.persist() {
                         self.gc_blobs();
                     }
+                } else if order_changed {
+                    self.revision += 1;
                 }
                 Reply::Settings(self.settings.clone())
             }
@@ -773,6 +776,7 @@ impl State {
                 // window is opened, not only after the next copy.
                 self.try_refresh_key();
                 self.prune_expired();
+                let pin_to_top = self.settings.pin_to_top;
                 let norm = normalize_fold(query.trim());
                 let tokens: Vec<String> = norm.split_whitespace().map(str::to_string).collect();
                 let mut scored: Vec<(i32, u64, u64, &ClipItem)> = self
@@ -780,13 +784,17 @@ impl State {
                     .iter()
                     .filter(|it| Self::matches_filter(it, filter))
                     .filter_map(|it| {
-                        let s = Self::score_item(it, &tokens)?;
+                        let s = Self::score_item(it, &tokens, pin_to_top)?;
                         Some((s, it.used_at, it.id, it))
                     })
                     .collect();
 
                 if tokens.is_empty() {
-                    scored.sort_by(|a, b| b.3.pinned.cmp(&a.3.pinned).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                    if pin_to_top {
+                        scored.sort_by(|a, b| b.3.pinned.cmp(&a.3.pinned).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                    } else {
+                        scored.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+                    }
                 } else {
                     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
                 }
@@ -1735,5 +1743,79 @@ mod tests {
         let restored_id = qa2_push_text(&mut st, &long, None);
         let Reply::Item { item: restored, .. } = st.handle(Request::GetItem { id: restored_id }) else { panic!() };
         assert_eq!(restored.text, long);
+    }
+
+    #[test]
+    fn pinned_items_stay_chronological_by_default_and_float_when_enabled() {
+        assert!(!AppSettings::default().pin_to_top);
+        let legacy: AppSettings = serde_json::from_str(r#"{"max_items": 250}"#).unwrap();
+        assert!(!legacy.pin_to_top);
+
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::random());
+
+        let id_old = qa2_push_text(&mut st, "clip alpha old", None);
+        let id_new = qa2_push_text(&mut st, "clip alpha new", None);
+        // Ensure distinct recent timestamps even within the same second.
+        let now = now_secs();
+        st.items.iter_mut().find(|i| i.id == id_old).unwrap().used_at = now - 20;
+        st.items.iter_mut().find(|i| i.id == id_new).unwrap().used_at = now - 10;
+
+        st.handle(Request::TogglePin { id: id_old });
+
+        let Reply::Items { items: all_default, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+        assert_eq!(
+            all_default.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![id_new, id_old]
+        );
+
+        let Reply::Items { items: pinned_only, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::Pinned,
+            limit: 50,
+        }) else { panic!() };
+        assert_eq!(pinned_only.iter().map(|i| i.id).collect::<Vec<_>>(), vec![id_old]);
+
+        let Reply::Items { items: search_default, .. } = st.handle(Request::List {
+            query: "clip".into(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+        assert_eq!(
+            search_default.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![id_new, id_old]
+        );
+
+        let rev_before = st.revision;
+        let mut s = AppSettings::default();
+        s.pin_to_top = true;
+        st.handle(Request::UpdateSettings { settings: s });
+        assert!(st.revision > rev_before);
+
+        let Reply::Items { items: all_top, .. } = st.handle(Request::List {
+            query: String::new(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+        assert_eq!(
+            all_top.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![id_old, id_new]
+        );
+
+        let Reply::Items { items: search_top, .. } = st.handle(Request::List {
+            query: "clip".into(),
+            filter: FilterKind::All,
+            limit: 50,
+        }) else { panic!() };
+        assert_eq!(
+            search_top.iter().map(|i| i.id).collect::<Vec<_>>(),
+            vec![id_old, id_new]
+        );
     }
 }

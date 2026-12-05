@@ -23,11 +23,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use theme::{PANEL_H, PANEL_RADIUS, PANEL_W, apply_theme_classes, dynamic_css, load_css, resolve_is_dark};
 
 const APP_ID: &str = "local.clipv.ui";
 const MARGIN: i32 = 14;
+/// Reopening within this long of closing puts the panel back where it was.
+const REOPEN_SAME_SPOT: Duration = Duration::from_millis(2500);
 const BATCH_SIZE: usize = 30;
 const THUMB_LOGICAL_W: i32 = 404;
 const THUMB_LOGICAL_H: i32 = 74;
@@ -179,6 +181,8 @@ struct ClipVApp {
     drag_origin: Cell<(f64, f64)>,
     just_dragged: Cell<bool>,
     pending_pointer_snap: Cell<bool>,
+    /// Where the panel was, and when, the last time it was closed.
+    last_close: Cell<Option<(Instant, (f64, f64))>>,
     motion_fallback_timer: RefCell<Option<glib::SourceId>>,
     subview_cleanup_timer: RefCell<Option<glib::SourceId>>,
     rendered_count: Cell<usize>,
@@ -278,6 +282,7 @@ impl ClipVApp {
             drag_origin: Cell::new((100.0, 100.0)),
             just_dragged: Cell::new(false),
             pending_pointer_snap: Cell::new(false),
+            last_close: Cell::new(None),
             motion_fallback_timer: RefCell::new(None),
             subview_cleanup_timer: RefCell::new(None),
             rendered_count: Cell::new(0),
@@ -881,6 +886,39 @@ impl ClipVApp {
         }
     }
 
+    /// Re-checks the opening position once the window's real size is known.
+    /// The size can arrive a few frames after the window is shown, so this
+    /// tries again shortly instead of giving up on the first look.
+    fn settle_position(self: &Rc<Self>, anchor: AnchorPos, mode: AnchorMode, attempt: u32) {
+        let me = Rc::clone(self);
+        let run = move || {
+            if !me.shown.get() || me.dragging.get() || me.just_dragged.get() || me.pending_pointer_snap.get() {
+                return;
+            }
+            let rw = me.win.width();
+            let rh = me.win.height();
+            if rw <= PANEL_W || rh <= PANEL_H {
+                if attempt < 4 {
+                    me.settle_position(anchor, mode, attempt + 1);
+                }
+                return;
+            }
+            let adj = scale_anchor_to_window(anchor, rw, rh);
+            let (nx, ny) = compute_popup_pos(adj, mode, PANEL_W, PANEL_H, MARGIN);
+            let (cur_x, cur_y) = me.panel_pos.get();
+            if (cur_x - nx as f64).abs() > 1.0 || (cur_y - ny as f64).abs() > 1.0 {
+                me.move_panel(nx as f64, ny as f64);
+            } else if me.settings.borrow().glass_enabled {
+                me.glass.refresh();
+            }
+        };
+        if attempt == 0 {
+            glib::idle_add_local_once(run);
+        } else {
+            glib::timeout_add_local_once(Duration::from_millis(40), run);
+        }
+    }
+
     fn cancel_motion_fallback_timer(&self) {
         if let Some(id) = self.motion_fallback_timer.borrow_mut().take() {
             id.remove();
@@ -962,10 +1000,20 @@ impl ClipVApp {
             let (target_w, target_h) = if has_win_size {
                 (win_w, win_h)
             } else {
-                (anchor.mon_w.max(PANEL_W + MARGIN * 2), anchor.mon_h.max(PANEL_H + MARGIN * 2))
+                first_canvas_estimate(anchor, mw, mh)
             };
             let scaled = scale_anchor_to_window(anchor, target_w, target_h);
             let (px, py) = compute_popup_pos(scaled, mode, PANEL_W, PANEL_H, MARGIN);
+            // Closed and reopened straight away: come back in the same spot
+            // rather than jumping because the anchor was re-read differently.
+            let reopened = self
+                .last_close
+                .get()
+                .filter(|(at, _)| has_win_size && at.elapsed() < REOPEN_SAME_SPOT);
+            let (px, py) = match reopened {
+                Some((_, (x, y))) => (x.round() as i32, y.round() as i32),
+                None => (px, py),
+            };
             if std::env::var_os("CLIPV_DEBUG").is_some() {
                 eprintln!(
                     "clipv-ui: show anchor={anchor:?} target=({target_w}x{target_h}) -> pos=({px},{py})"
@@ -987,25 +1035,9 @@ impl ClipVApp {
             }
             self.chrome.search_entry.grab_focus();
 
-            let me = Rc::clone(self);
-            glib::idle_add_local_once(move || {
-                if !me.shown.get() || me.dragging.get() || me.pending_pointer_snap.get() {
-                    return;
-                }
-                let rw = me.win.width();
-                let rh = me.win.height();
-                if rw <= PANEL_W || rh <= PANEL_H {
-                    return;
-                }
-                let adj = scale_anchor_to_window(anchor, rw, rh);
-                let (nx, ny) = compute_popup_pos(adj, mode, PANEL_W, PANEL_H, MARGIN);
-                let (cur_x, cur_y) = me.panel_pos.get();
-                if (cur_x - nx as f64).abs() > 1.0 || (cur_y - ny as f64).abs() > 1.0 {
-                    me.move_panel(nx as f64, ny as f64);
-                } else if me.settings.borrow().glass_enabled {
-                    me.glass.refresh();
-                }
-            });
+            if reopened.is_none() {
+                self.settle_position(anchor, mode, 0);
+            }
         } else {
             let (ww, wh) = self.canvas_size();
             let cx = ((ww - PANEL_W) / 2).max(MARGIN);
@@ -1047,6 +1079,9 @@ impl ClipVApp {
     }
 
     fn hide(&self) {
+        if self.shown.get() && !self.pending_pointer_snap.get() {
+            self.last_close.set(Some((Instant::now(), self.panel_pos.get())));
+        }
         self.pending_pointer_snap.set(false);
         self.cancel_motion_fallback_timer();
         self.cancel_subview_cleanup();
@@ -1882,6 +1917,58 @@ fn fetch_settings() -> AppSettings {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// Best guess at the window's size before it has ever been shown.
+///
+/// The shell may measure the screen in real pixels while this window is
+/// measured in scaled ones (a 4K screen at 200% is 3840 wide to the shell and
+/// 1920 wide here). Using the shell's numbers unscaled put the very first
+/// opening in the wrong place.
+fn first_canvas_estimate(anchor: AnchorPos, mon_w: i32, mon_h: i32) -> (i32, i32) {
+    let min_w = PANEL_W + MARGIN * 2;
+    let min_h = PANEL_H + MARGIN * 2;
+    if mon_w <= 0 || mon_h <= 0 {
+        return (anchor.mon_w.max(min_w), anchor.mon_h.max(min_h));
+    }
+    // A panel or dock shrinks the work area on one side only, so the larger
+    // of the two ratios is the true scale between the two measurements.
+    let f = (anchor.mon_w as f64 / mon_w as f64).max(anchor.mon_h as f64 / mon_h as f64);
+    let f = if f < 1.02 { 1.0 } else { f };
+    (
+        ((anchor.mon_w as f64 / f).round() as i32).max(min_w),
+        ((anchor.mon_h as f64 / f).round() as i32).max(min_h),
+    )
+}
+
+#[cfg(test)]
+mod canvas_tests {
+    use super::*;
+
+    fn work(w: i32, h: i32) -> AnchorPos {
+        AnchorPos {
+            x: 0,
+            y: 0,
+            mon_x: 0,
+            mon_y: 0,
+            mon_w: w,
+            mon_h: h,
+            caret_h: 0,
+            focus_x: 0,
+            focus_w: 0,
+            source: AnchorSource::Pointer,
+        }
+    }
+
+    #[test]
+    fn first_estimate_matches_the_real_window() {
+        // 4K at 200% with a 92px taskbar: shell says 3840x2068, window is 1920x1034.
+        assert_eq!(first_canvas_estimate(work(3840, 2068), 1920, 1080), (1920, 1034));
+        // Same units on both sides: the work area is the window.
+        assert_eq!(first_canvas_estimate(work(1920, 1034), 1920, 1080), (1920, 1034));
+        // 4K at 125% in real pixels.
+        assert_eq!(first_canvas_estimate(work(3840, 2068), 3072, 1728), (3072, 1654));
+    }
 }
 
 fn active_monitor_size(widget: &impl IsA<gtk::Widget>) -> (i32, i32) {

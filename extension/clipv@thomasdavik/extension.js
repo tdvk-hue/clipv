@@ -123,7 +123,14 @@ export default class ClipVBridge extends Extension {
                         this._lastCaret = null;
                         this._caretWin = null;
                         this._textInputActive = false;
+                        this._caretSticky = false;
+                    } else if (this._lastCaret && this._caretUsedForPopup) {
+                        // Back from the popup to the same text: the caret is
+                        // where it was, so the next opening uses it again.
+                        this._lastCaretUs = GLib.get_monotonic_time();
+                        this._caretSticky = true;
                     }
+                    this._caretUsedForPopup = false;
                 }
             },
             this,
@@ -133,6 +140,14 @@ export default class ClipVBridge extends Extension {
         // Dual GNOME 51 caret tracker: Wayland text-input (Main.inputMethod) +
         // XWayland / IBus fallback (IBusManager.getIBusManager()).
         Main.inputMethod.connectObject('cursor-location-changed', (_im, rect) => {
+            // The popup's own search box has a caret too. Taking that for the
+            // user's typing position made the next opening land somewhere else.
+            if (this._uiHasFocus()) {
+                this._imRectIsOurs = true;
+                return;
+            }
+            this._imRectIsOurs = false;
+            this._caretSticky = false;
             const r = this._extractRect(rect);
             if (r) {
                 this._lastCaret = r;
@@ -145,8 +160,9 @@ export default class ClipVBridge extends Extension {
         this._ibusManager = IBusManager.getIBusManager();
         this._ibusManager.connectObject(
             'set-cursor-location', (_mgr, rect) => {
-                if (Main.inputMethod.currentFocus)
+                if (Main.inputMethod.currentFocus || this._uiHasFocus())
                     return;
+                this._caretSticky = false;
                 const r = this._extractRect(rect);
                 if (r) {
                     this._lastCaret = r;
@@ -159,6 +175,10 @@ export default class ClipVBridge extends Extension {
                 this._textInputActive = true;
             },
             'focus-out', () => {
+                // Losing focus to our own popup is not the user leaving the text.
+                if (this._uiHasFocus())
+                    return;
+                this._caretSticky = false;
                 this._textInputActive = false;
                 this._lastCaret = null;
                 this._caretWin = null;
@@ -377,17 +397,24 @@ export default class ClipVBridge extends Extension {
         return {x, y, w: Number.isFinite(w) ? w : 0, h: Number.isFinite(h) ? h : 0};
     }
 
+    _uiHasFocus() {
+        const w = global.display.focus_window;
+        return (w?.get_gtk_application_id?.() ?? w?.get_wm_class?.() ?? '') === UI_APP_ID;
+    }
+
     _resolveCaret(focusWin) {
+        const nowUs = GLib.get_monotonic_time();
+        const sticky = this._caretSticky && this._lastCaret &&
+            (nowUs - this._lastCaretUs) < CARET_STALE_US;
         const hasActiveInput = Boolean(Main.inputMethod.currentFocus) || this._textInputActive;
-        if (!hasActiveInput)
+        if (!hasActiveInput && !sticky)
             return null;
 
-        const nowUs = GLib.get_monotonic_time();
         let rect = null;
         if (this._lastCaret && (nowUs - this._lastCaretUs) < CARET_STALE_US &&
             (!this._caretWin || !focusWin || this._caretWin === focusWin)) {
             rect = this._lastCaret;
-        } else if (Main.inputMethod.currentFocus && Main.inputMethod._cursorRect) {
+        } else if (Main.inputMethod.currentFocus && Main.inputMethod._cursorRect && !this._imRectIsOurs) {
             rect = this._extractRect(Main.inputMethod._cursorRect);
         } else {
             rect = this._extractRect(this._ibusManager?._candidatePopup?._dummyCursor);
@@ -428,6 +455,7 @@ export default class ClipVBridge extends Extension {
             y = caret.y;
             h = caret.h;
             source = 'caret';
+            this._caretUsedForPopup = true;
         } else {
             const [px, py] = global.get_pointer();
             x = Math.round(px);

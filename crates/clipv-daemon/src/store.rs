@@ -195,9 +195,11 @@ pub fn load_vault(path: &Path, key: &Key) -> Loaded {
             match load_blob(&blob_path, key).and_then(|b| String::from_utf8(b.to_vec()).ok()) {
                 Some(text) => item.text = text,
                 None => {
-                    // The long text is gone; keep the clip with what is left of it.
+                    // The long text is gone; keep the clip with its preview and
+                    // re-hash the preview so re-copying the full text restores it.
                     eprintln!("clipvd: long text of clip {} could not be read; keeping its preview", item.id);
                     item.text = item.preview.clone();
+                    item.hash = clipv_proto::sha256_hex(item.text.as_bytes());
                 }
             }
         }

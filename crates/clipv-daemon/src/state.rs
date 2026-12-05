@@ -219,10 +219,14 @@ impl State {
             last_key_attempt: None,
         };
         if st.key.is_some() && st.vault_loaded {
-            if st.enforce_retention() {
-                st.persist();
+            let persisted = if st.enforce_retention() {
+                st.persist()
+            } else {
+                true
+            };
+            if persisted {
+                st.gc_blobs();
             }
-            st.gc_blobs();
         }
         st
     }
@@ -278,14 +282,18 @@ impl State {
         }
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> bool {
         if !self.vault_loaded {
-            return;
+            return true;
         }
-        let Some(k) = &self.key else { return };
+        let Some(k) = &self.key else {
+            return true;
+        };
         if let Err(e) = store::save_items(&self.data_dir.join("vault.enc"), k, self.next_id, &self.items) {
             eprintln!("clipvd: could not save history: {e}");
+            return false;
         }
+        true
     }
 
     pub(crate) fn unlock_with_key(&mut self, k: Key) {
@@ -336,8 +344,9 @@ impl State {
         };
         if self.vault_loaded {
             self.enforce_retention();
-            self.gc_blobs();
-            self.persist();
+            if self.persist() {
+                self.gc_blobs();
+            }
         }
         // Saved history was merged in and clips were renumbered: every open
         // window must reload instead of acting on the old numbers.
@@ -408,7 +417,9 @@ impl State {
         }
         if self.enforce_retention() {
             self.revision += 1;
-            self.persist();
+            if self.persist() {
+                self.gc_blobs();
+            }
             true
         } else {
             false
@@ -448,11 +459,7 @@ impl State {
             });
         }
 
-        let changed = self.items.len() != before;
-        if changed {
-            self.gc_blobs();
-        }
-        changed
+        self.items.len() != before
     }
 
     fn push_clip(
@@ -541,9 +548,11 @@ impl State {
                 tag: None,
             };
             self.items.insert(0, item);
-            self.enforce_retention();
+            let evicted = self.enforce_retention();
             self.revision += 1;
-            self.persist();
+            if self.persist() && evicted {
+                self.gc_blobs();
+            }
             return Reply::Pushed { id: Some(id), ignored: false };
         }
 
@@ -591,9 +600,11 @@ impl State {
             tag: None,
         };
         self.items.insert(0, item);
-        self.enforce_retention();
+        let evicted = self.enforce_retention();
         self.revision += 1;
-        self.persist();
+        if self.persist() && evicted {
+            self.gc_blobs();
+        }
         Reply::Pushed { id: Some(id), ignored: false }
     }
 
@@ -748,7 +759,9 @@ impl State {
                 // Only rewrite the vault when the new limits actually removed clips.
                 if self.enforce_retention() {
                     self.revision += 1;
-                    self.persist();
+                    if self.persist() {
+                        self.gc_blobs();
+                    }
                 }
                 Reply::Settings(self.settings.clone())
             }
@@ -871,18 +884,20 @@ impl State {
                     }
                     it.used_at = now_secs();
                 }
-                self.gc_blobs();
                 self.revision += 1;
-                self.persist();
+                if self.persist() {
+                    self.gc_blobs();
+                }
                 Reply::Ack
             }
             Request::Delete { id } => {
                 let before = self.items.len();
                 self.items.retain(|i| i.id != id);
                 if self.items.len() != before {
-                    self.gc_blobs();
                     self.revision += 1;
-                    self.persist();
+                    if self.persist() {
+                        self.gc_blobs();
+                    }
                 }
                 Reply::Ack
             }
@@ -890,9 +905,10 @@ impl State {
                 let before = self.items.len();
                 self.items.retain(|i| i.pinned);
                 if self.items.len() != before {
-                    self.gc_blobs();
                     self.revision += 1;
-                    self.persist();
+                    if self.persist() {
+                        self.gc_blobs();
+                    }
                 }
                 Reply::Ack
             }
@@ -1691,5 +1707,33 @@ mod tests {
 
         st.handle(Request::Delete { id });
         assert_eq!(fs::read_dir(d.path().join("blobs")).unwrap().count(), 0, "long text file left behind");
+    }
+
+    #[test]
+    fn missing_long_text_blob_can_be_restored_by_recopying() {
+        let d = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let r = tempfile::tempdir().unwrap();
+        let key_bytes = [12u8; 32];
+        let long = "restore-me ".repeat(10_000);
+        let id = {
+            let mut st = State::new_for_test(d.path().into(), c.path().into(), r.path().into(), Key::from_bytes(&key_bytes).unwrap());
+            qa2_push_text(&mut st, &long, None)
+        };
+
+        // Simulate missing external text blob while vault.enc stays intact
+        for ent in fs::read_dir(d.path().join("blobs")).unwrap().flatten() {
+            fs::remove_file(ent.path()).unwrap();
+        }
+
+        let mut st = State::new_locked_for_test(d.path().into(), c.path().into(), r.path().into());
+        st.unlock_with_key(Key::from_bytes(&key_bytes).unwrap());
+        let Reply::Item { item: degraded, .. } = st.handle(Request::GetItem { id }) else { panic!() };
+        assert_eq!(degraded.text, degraded.preview);
+
+        // Re-copying the full text creates a fresh restored clip rather than deduping to preview
+        let restored_id = qa2_push_text(&mut st, &long, None);
+        let Reply::Item { item: restored, .. } = st.handle(Request::GetItem { id: restored_id }) else { panic!() };
+        assert_eq!(restored.text, long);
     }
 }

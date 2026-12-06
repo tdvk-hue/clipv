@@ -45,6 +45,8 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     let sub = gtk::Label::builder()
         .label("Saved automatically · Encrypted locally")
         .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .build();
     sub.add_css_class("clipv-subtitle");
     title_col.append(&title);
@@ -169,7 +171,7 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
 
     let paste_row = pref_row(
         "Paste on select",
-        Some("Smart pastes when typing in a box or terminal; otherwise copies only"),
+        Some("Smart pastes in text boxes & terminals; otherwise copies"),
         true,
     );
     let paste_seg = segmented(
@@ -226,9 +228,19 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     let ret_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
     ret_col.set_hexpand(true);
     ret_col.set_valign(gtk::Align::Center);
-    let ret_t = gtk::Label::builder().label("Keep history").xalign(0.0).build();
+    let ret_t = gtk::Label::builder()
+        .label("Keep history")
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
     ret_t.add_css_class("pref-row-title");
-    let ret_sub = gtk::Label::builder().label("Pinned items are always kept").xalign(0.0).build();
+    let ret_sub = gtk::Label::builder()
+        .label("Pinned items are always kept")
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
     ret_sub.add_css_class("pref-row-sub");
     ret_col.append(&ret_t);
     ret_col.append(&ret_sub);
@@ -330,11 +342,18 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     priv_inner.add_css_class("pref-row");
     priv_inner.add_css_class("pref-row-sep");
 
-    let ign_title = gtk::Label::builder().label("Ignored apps").xalign(0.0).build();
+    let ign_title = gtk::Label::builder()
+        .label("Ignored apps")
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
     ign_title.add_css_class("pref-row-title");
     let ign_sub = gtk::Label::builder()
         .label("Copies from these password & secret apps are never recorded")
         .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
         .build();
     ign_sub.add_css_class("pref-row-sub");
     priv_inner.append(&ign_title);
@@ -360,6 +379,7 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let add_entry = gtk::Entry::builder()
         .placeholder_text("Add app name to ignore…")
+        .width_chars(8)
         .hexpand(true)
         .build();
     add_entry.add_css_class("app-add-entry");
@@ -408,7 +428,7 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
 
     let role_row = pref_row(
         "Sync pinned clips",
-        Some("Encrypted over Tailscale — pinned items only"),
+        Some("Encrypted over Tailscale · pinned only"),
         false,
     );
 
@@ -416,7 +436,11 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     hub_box.add_css_class("pref-row");
     hub_box.add_css_class("pref-row-sep");
 
-    let hub_status_lbl = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    let hub_status_lbl = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
     hub_status_lbl.add_css_class("pref-row-sub");
     hub_box.append(&hub_status_lbl);
 
@@ -434,13 +458,18 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     client_box.add_css_class("pref-row");
     client_box.add_css_class("pref-row-sep");
 
-    let client_status_lbl = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    let client_status_lbl = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
     client_status_lbl.add_css_class("pref-row-sub");
     client_box.append(&client_status_lbl);
 
     let pair_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let code_entry = gtk::Entry::builder()
         .placeholder_text("Paste pairing code from Hub…")
+        .width_chars(8)
         .hexpand(true)
         .build();
     code_entry.add_css_class("app-add-entry");
@@ -735,12 +764,22 @@ fn pref_row(title: &str, subtitle: Option<&str>, sep: bool) -> gtk::Box {
     col.set_hexpand(true);
     col.set_valign(gtk::Align::Center);
 
-    let t = gtk::Label::builder().label(title).xalign(0.0).build();
+    let t = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .build();
     t.add_css_class("pref-row-title");
     col.append(&t);
 
     if let Some(sub) = subtitle {
-        let s = gtk::Label::builder().label(sub).xalign(0.0).build();
+        let s = gtk::Label::builder()
+            .label(sub)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .build();
         s.add_css_class("pref-row-sub");
         col.append(&s);
     }

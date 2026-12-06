@@ -776,6 +776,9 @@ impl ClipVApp {
         let me3 = Rc::clone(self);
         let me4 = Rc::clone(self);
         let me5 = Rc::clone(self);
+        let me6 = Rc::clone(self);
+        let me7 = Rc::clone(self);
+        let me8 = Rc::clone(self);
         settings_win::build_settings_view(
             current,
             settings_win::SettingsCallbacks {
@@ -796,6 +799,62 @@ impl ClipVApp {
                     me4.reload_items();
                 }),
                 on_toast: Rc::new(move |msg| me5.show_toast(&msg)),
+                on_get_sync_status: Rc::new(|| {
+                    Client::connect()
+                        .and_then(|mut c| c.call(&Request::GetSyncStatus))
+                        .ok()
+                        .and_then(|r| match r {
+                            Reply::SyncStatus(st) => Some(st),
+                            _ => None,
+                        })
+                }),
+                on_copy_pairing_code: Rc::new(move || {
+                    let mut c = Client::connect().map_err(|_| "ClipV service is not running".to_string())?;
+                    match c.call(&Request::GetPairingCode).map_err(|e| e.to_string())? {
+                        Reply::PairingCode { code } => {
+                            me6.win.clipboard().set_text(&code);
+                            WidgetExt::display(&me6.win).sync();
+                            Ok("Pairing code copied — paste on your other PC".into())
+                        }
+                        Reply::Error { message } => Err(message),
+                        _ => Err("Unexpected response".into()),
+                    }
+                }),
+                on_apply_pairing_code: Rc::new(move |code| {
+                    let mut c = Client::connect().map_err(|_| "ClipV service is not running".to_string())?;
+                    match c
+                        .call(&Request::ApplyPairingCode {
+                            code: code.to_string(),
+                        })
+                        .map_err(|e| e.to_string())?
+                    {
+                        Reply::SyncStatus(st) => {
+                            me7.reload_items();
+                            Ok(st)
+                        }
+                        Reply::Error { message } => Err(message),
+                        _ => Err("Unexpected response".into()),
+                    }
+                }),
+                on_sync_now: Rc::new(move || {
+                    let mut c = Client::connect().map_err(|_| "ClipV service is not running".to_string())?;
+                    match c.call(&Request::SyncNow).map_err(|e| e.to_string())? {
+                        Reply::SyncStatus(st) => {
+                            me8.reload_items();
+                            Ok(st)
+                        }
+                        Reply::Error { message } => Err(message),
+                        _ => Err("Unexpected response".into()),
+                    }
+                }),
+                on_reset_sync_key: Rc::new(|| {
+                    let mut c = Client::connect().map_err(|_| "ClipV service is not running".to_string())?;
+                    match c.call(&Request::ResetSyncKey).map_err(|e| e.to_string())? {
+                        Reply::SyncStatus(st) => Ok(st),
+                        Reply::Error { message } => Err(message),
+                        _ => Err("Unexpected response".into()),
+                    }
+                }),
             },
         )
     }
@@ -2135,6 +2194,11 @@ fn render_preview_png(out_path: &str, is_dark: bool, emoji_mode: bool, settings_
                 on_clear_unpinned: Rc::new(|| {}),
                 on_wipe_all: Rc::new(|| {}),
                 on_toast: Rc::new(|_| {}),
+                on_get_sync_status: Rc::new(|| None),
+                on_copy_pairing_code: Rc::new(|| Err("preview".into())),
+                on_apply_pairing_code: Rc::new(|_| Err("preview".into())),
+                on_sync_now: Rc::new(|| Err("preview".into())),
+                on_reset_sync_key: Rc::new(|| Err("preview".into())),
             },
         );
         chrome.body_stack.add_named(&view, Some("subview"));

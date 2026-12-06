@@ -1,13 +1,16 @@
 use crate::keyring::{self, KeyState};
 use crate::store::{self, Key, Loaded};
+use crate::sync::{SyncBundle, SyncPinRecord};
 use clipv_proto::classify::{classify_text, image_dimensions, sanitize_display};
 use clipv_proto::ipc::{Reply, Request, runtime_dir};
 use clipv_proto::privacy::should_ignore_clip;
 use clipv_proto::search::fuzzy_token_score;
+use clipv_proto::sync_code::{decode_base64url, encode_base64url};
 use clipv_proto::{
-    AppSettings, ClipItem, ClipKind, FilterKind, PasteMode, RetentionMode, StatusInfo, sha256_hex,
+    AppSettings, ClipItem, ClipKind, DEFAULT_SYNC_PORT, FilterKind, PasteMode, RetentionMode,
+    StatusInfo, SyncRole, SyncTombstone, sha256_hex,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +48,8 @@ const DECRYPTED_EXTS: [&str; 5] = [".png", ".jpg", ".webp", ".gif", ".bmp"];
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 /// Search looks at this much of each clip's text.
 const SEARCH_TEXT_BYTES: usize = 64 * 1024;
+const SYNC_TOMBSTONE_MAX_AGE_MS: u64 = 90 * 86_400 * 1000;
+const MAX_SYNC_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 /// The limits every settings value must stay within, whether it came from
 /// the app or from the settings file.
@@ -57,6 +62,12 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
     } else {
         AppSettings::default().panel_opacity
     };
+    settings.sync_hub_addr = settings.sync_hub_addr.trim().to_string();
+    settings.sync_port = if settings.sync_port == 0 {
+        DEFAULT_SYNC_PORT
+    } else {
+        settings.sync_port.max(1025)
+    };
     settings
 }
 
@@ -65,6 +76,25 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn bump_ms(prev: u64) -> u64 {
+    now_ms().max(prev.saturating_add(1))
+}
+
+fn normalize_loaded_pins(items: &mut [ClipItem]) {
+    for it in items {
+        if it.pinned && it.pin_updated_at == 0 {
+            it.pin_updated_at = it.used_at.saturating_mul(1000).max(1);
+        }
+    }
 }
 
 fn normalize_fold(s: &str) -> String {
@@ -135,6 +165,7 @@ fn list_view(item: &ClipItem) -> ClipItem {
         created_at: item.created_at,
         used_at: item.used_at,
         pinned: item.pinned,
+        pin_updated_at: item.pin_updated_at,
         tag: item.tag,
     }
 }
@@ -149,6 +180,7 @@ pub struct State {
     next_id: u64,
     revision: u64,
     items: Vec<ClipItem>,
+    sync_tombstones: Vec<SyncTombstone>,
     settings: AppSettings,
     last_key_attempt: Option<std::time::Instant>,
 }
@@ -156,6 +188,12 @@ pub struct State {
 impl State {
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub fn settings(&self) -> AppSettings {
+        self.settings.clone()
+    }
+    pub fn pinned_count(&self) -> usize {
+        self.items.iter().filter(|i| i.pinned).count()
     }
     pub fn load() -> Self {
         let data_dir = data_dir();
@@ -183,12 +221,15 @@ impl State {
 
         let mut next_id = 1;
         let mut items = Vec::new();
+        let mut sync_tombstones = Vec::new();
         let mut vault_loaded = false;
         if let Some(k) = &key {
             match store::load_vault(&data_dir.join("vault.enc"), k) {
-                Loaded::Ok(snap) => {
+                Loaded::Ok(mut snap) => {
                     next_id = snap.next_id.max(1);
+                    normalize_loaded_pins(&mut snap.items);
                     items = snap.items;
+                    sync_tombstones = snap.sync_tombstones;
                     vault_loaded = true;
                 }
                 Loaded::Missing => {
@@ -215,9 +256,11 @@ impl State {
             next_id,
             revision: 1,
             items,
+            sync_tombstones,
             settings,
             last_key_attempt: None,
         };
+        st.prune_old_tombstones();
         if st.key.is_some() && st.vault_loaded {
             let persisted = if st.enforce_retention() {
                 st.persist()
@@ -252,6 +295,7 @@ impl State {
             next_id: 1,
             revision: 1,
             items: Vec::new(),
+            sync_tombstones: Vec::new(),
             settings: AppSettings::default(),
             last_key_attempt: None,
         }
@@ -277,6 +321,7 @@ impl State {
             next_id: 1,
             revision: 1,
             items: Vec::new(),
+            sync_tombstones: Vec::new(),
             settings: AppSettings::default(),
             last_key_attempt: None,
         }
@@ -289,26 +334,79 @@ impl State {
         let Some(k) = &self.key else {
             return true;
         };
-        if let Err(e) = store::save_items(&self.data_dir.join("vault.enc"), k, self.next_id, &self.items) {
+        if let Err(e) = store::save_items(
+            &self.data_dir.join("vault.enc"),
+            k,
+            self.next_id,
+            &self.items,
+            &self.sync_tombstones,
+        ) {
             eprintln!("clipvd: could not save history: {e}");
             return false;
         }
         true
     }
 
+    fn tombstone_ts(&self, hash: &str) -> u64 {
+        self.sync_tombstones
+            .iter()
+            .filter(|t| t.hash == hash)
+            .map(|t| t.deleted_at_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn record_tombstone(&mut self, hash: &str, ts: u64) {
+        if let Some(existing) = self.sync_tombstones.iter_mut().find(|t| t.hash == hash) {
+            existing.deleted_at_ms = existing.deleted_at_ms.max(ts);
+        } else {
+            self.sync_tombstones.push(SyncTombstone {
+                hash: hash.to_string(),
+                deleted_at_ms: ts,
+            });
+        }
+    }
+
+    fn prune_old_tombstones(&mut self) {
+        let cutoff = now_ms().saturating_sub(SYNC_TOMBSTONE_MAX_AGE_MS);
+        self.sync_tombstones.retain(|t| t.deleted_at_ms >= cutoff);
+    }
+
+    pub fn set_sync_config(&mut self, role: SyncRole, hub_addr: Option<String>, port: Option<u16>) -> AppSettings {
+        self.settings.sync_role = role;
+        if let Some(addr) = hub_addr {
+            self.settings.sync_hub_addr = addr;
+        }
+        if let Some(p) = port {
+            self.settings.sync_port = p;
+        }
+        self.settings = sanitize_settings(self.settings.clone());
+        save_settings(&self.config_dir, &self.settings);
+        self.revision += 1;
+        self.settings.clone()
+    }
+
     pub(crate) fn unlock_with_key(&mut self, k: Key) {
         match store::load_vault(&self.data_dir.join("vault.enc"), &k) {
-            Loaded::Ok(snap) => {
+            Loaded::Ok(mut snap) => {
+                normalize_loaded_pins(&mut snap.items);
                 let mut merged = snap.items;
                 let mut next_id = snap.next_id.max(1);
                 for mut ram in std::mem::take(&mut self.items).into_iter().rev() {
                     if let Some(existing) = merged.iter_mut().find(|it| it.hash == ram.hash) {
                         existing.used_at = existing.used_at.max(ram.used_at);
+                        if ram.pinned && (!existing.pinned || ram.pin_updated_at > existing.pin_updated_at) {
+                            existing.pinned = true;
+                            existing.pin_updated_at = ram.pin_updated_at;
+                        }
                     } else {
                         ram.id = next_id;
                         next_id += 1;
                         merged.insert(0, ram);
                     }
+                }
+                for tomb in snap.sync_tombstones {
+                    self.record_tombstone(&tomb.hash, tomb.deleted_at_ms);
                 }
                 self.items = merged;
                 self.next_id = next_id;
@@ -545,6 +643,7 @@ impl State {
                 created_at: now,
                 used_at: now,
                 pinned: false,
+                pin_updated_at: 0,
                 tag: None,
             };
             self.items.insert(0, item);
@@ -597,6 +696,7 @@ impl State {
             created_at: now,
             used_at: now,
             pinned: false,
+            pin_updated_at: 0,
             tag: None,
         };
         self.items.insert(0, item);
@@ -825,8 +925,18 @@ impl State {
                 }
             }
             Request::TogglePin { id } => {
-                if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
-                    it.pinned = !it.pinned;
+                if let Some(idx) = self.items.iter().position(|i| i.id == id) {
+                    let hash = self.items[idx].hash.clone();
+                    let tomb = self.tombstone_ts(&hash);
+                    let prev = self.items[idx].pin_updated_at.max(tomb);
+                    let ts = bump_ms(prev);
+                    let now_pinned = !self.items[idx].pinned;
+                    self.items[idx].pinned = now_pinned;
+                    self.items[idx].pin_updated_at = ts;
+                    if !now_pinned {
+                        self.record_tombstone(&hash, ts);
+                        self.prune_old_tombstones();
+                    }
                     self.revision += 1;
                     self.persist();
                     Reply::Ack
@@ -837,6 +947,9 @@ impl State {
             Request::SetTag { id, tag } => {
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                     it.tag = tag;
+                    if it.pinned {
+                        it.pin_updated_at = bump_ms(it.pin_updated_at);
+                    }
                     self.revision += 1;
                     self.persist();
                     Reply::Ack
@@ -851,23 +964,40 @@ impl State {
                 if text.len() > MAX_TEXT_BYTES {
                     return Reply::Error { message: "text too large".into() };
                 }
-                if !self.items.iter().any(|i| i.id == id) {
+                let Some(idx) = self.items.iter().position(|i| i.id == id) else {
                     return Reply::Error { message: "item not found".into() };
-                }
-                if self.items.iter().any(|i| i.id == id && matches!(i.kind, ClipKind::Image { .. })) {
+                };
+                if matches!(self.items[idx].kind, ClipKind::Image { .. }) {
                     return Reply::Error { message: "cannot edit image text".into() };
                 }
+                let old_hash = self.items[idx].hash.clone();
+                let was_pinned = self.items[idx].pinned;
+                let prev_pin_ts = self.items[idx].pin_updated_at;
                 let new_hash = sha256_hex(text.as_bytes());
                 let dup_pinned = self
                     .items
                     .iter()
                     .any(|i| i.id != id && i.hash == new_hash && i.pinned);
+                let dup_pin_ts = self
+                    .items
+                    .iter()
+                    .filter(|i| i.id != id && i.hash == new_hash)
+                    .map(|i| i.pin_updated_at)
+                    .max()
+                    .unwrap_or(0);
                 let dup_tag = self
                     .items
                     .iter()
                     .find(|i| i.id != id && i.hash == new_hash)
                     .and_then(|i| i.tag);
+                let mut edit_ts = None;
+                if was_pinned && new_hash != old_hash {
+                    let ts = bump_ms(prev_pin_ts.max(self.tombstone_ts(&old_hash)));
+                    self.record_tombstone(&old_hash, ts);
+                    edit_ts = Some(ts);
+                }
                 self.items.retain(|i| i.id == id || i.hash != new_hash);
+                let new_tomb = self.tombstone_ts(&new_hash);
                 if let Some(it) = self.items.iter_mut().find(|i| i.id == id) {
                     let (kind, preview) = classify_text("text/plain", &text);
                     it.mime = if matches!(kind, ClipKind::File { .. }) {
@@ -887,11 +1017,16 @@ impl State {
                     it.text = text;
                     it.html = None;
                     it.pinned |= dup_pinned;
+                    if it.pinned {
+                        let base = edit_ts.unwrap_or(prev_pin_ts).max(dup_pin_ts).max(new_tomb);
+                        it.pin_updated_at = bump_ms(base);
+                    }
                     if it.tag.is_none() {
                         it.tag = dup_tag;
                     }
                     it.used_at = now_secs();
                 }
+                self.prune_old_tombstones();
                 self.revision += 1;
                 if self.persist() {
                     self.gc_blobs();
@@ -899,9 +1034,19 @@ impl State {
                 Reply::Ack
             }
             Request::Delete { id } => {
+                let deleted_pin = self
+                    .items
+                    .iter()
+                    .find(|i| i.id == id && i.pinned)
+                    .map(|i| (i.hash.clone(), i.pin_updated_at));
                 let before = self.items.len();
                 self.items.retain(|i| i.id != id);
                 if self.items.len() != before {
+                    if let Some((hash, prev_ts)) = deleted_pin {
+                        let ts = bump_ms(prev_ts.max(self.tombstone_ts(&hash)));
+                        self.record_tombstone(&hash, ts);
+                        self.prune_old_tombstones();
+                    }
                     self.revision += 1;
                     if self.persist() {
                         self.gc_blobs();
@@ -921,6 +1066,17 @@ impl State {
                 Reply::Ack
             }
             Request::WipeAll => {
+                let pinned_hashes: Vec<(String, u64)> = self
+                    .items
+                    .iter()
+                    .filter(|i| i.pinned)
+                    .map(|i| (i.hash.clone(), i.pin_updated_at))
+                    .collect();
+                for (hash, prev_ts) in pinned_hashes {
+                    let ts = bump_ms(prev_ts.max(self.tombstone_ts(&hash)));
+                    self.record_tombstone(&hash, ts);
+                }
+                self.prune_old_tombstones();
                 self.items.clear();
                 // "Wipe all" means all: also blobs we cannot index right now
                 // (keyring locked) and any vault that was set aside earlier.
@@ -940,10 +1096,286 @@ impl State {
                 let _ = fs::remove_file(self.data_dir.join("vault.enc"));
                 let _ = fs::remove_dir_all(self.runtime_dir.join("outgoing"));
                 let _ = fs::create_dir_all(self.runtime_dir.join("outgoing"));
+                if !self.sync_tombstones.is_empty() {
+                    self.persist();
+                }
                 self.revision += 1;
                 Reply::Ack
             }
+            Request::GetSyncStatus
+            | Request::GetPairingCode
+            | Request::ApplyPairingCode { .. }
+            | Request::SyncNow
+            | Request::ResetSyncKey => Reply::Error {
+                message: "sync requests must go through server".into(),
+            },
         }
+    }
+
+    pub fn sync_digest_and_hashes(&self) -> (String, Vec<String>) {
+        let mut pins: Vec<(&str, u64, &str)> = self
+            .items
+            .iter()
+            .filter(|i| i.pinned)
+            .map(|i| {
+                let tag = i.tag.map(|t| t.label()).unwrap_or("");
+                (i.hash.as_str(), i.pin_updated_at, tag)
+            })
+            .collect();
+        pins.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut tombs: Vec<(&str, u64)> = self
+            .sync_tombstones
+            .iter()
+            .map(|t| (t.hash.as_str(), t.deleted_at_ms))
+            .collect();
+        tombs.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut canonical = String::new();
+        for (h, ts, tag) in &pins {
+            canonical.push_str("P:");
+            canonical.push_str(h);
+            canonical.push(':');
+            canonical.push_str(&ts.to_string());
+            canonical.push(':');
+            canonical.push_str(tag);
+            canonical.push('\n');
+        }
+        for (h, ts) in &tombs {
+            canonical.push_str("T:");
+            canonical.push_str(h);
+            canonical.push(':');
+            canonical.push_str(&ts.to_string());
+            canonical.push('\n');
+        }
+        let image_hashes: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| i.pinned && matches!(i.kind, ClipKind::Image { .. }))
+            .map(|i| i.hash.clone())
+            .collect();
+        (sha256_hex(canonical.as_bytes()), image_hashes)
+    }
+
+    fn load_image_bytes_for_sync(&self, blob_id: &str) -> Option<Vec<u8>> {
+        if let Some(k) = &self.key {
+            let p = self.data_dir.join("blobs").join(format!("{blob_id}.enc"));
+            if let Some(plain) = store::load_blob(&p, k) {
+                return Some(plain.to_vec());
+            }
+        }
+        let fallback = self.runtime_dir.join("outgoing").join(format!("{blob_id}.img"));
+        fs::read(&fallback).ok()
+    }
+
+    pub fn export_sync_bundle(&self, peer_have_image_hashes: &HashSet<String>) -> SyncBundle {
+        let pins = self
+            .items
+            .iter()
+            .filter(|i| i.pinned)
+            .map(|it| {
+                let (is_image, image_b64) = match &it.kind {
+                    ClipKind::Image { blob_id, .. } => {
+                        let b64 = if peer_have_image_hashes.contains(&it.hash) {
+                            None
+                        } else {
+                            self.load_image_bytes_for_sync(blob_id)
+                                .filter(|b| !b.is_empty() && b.len() <= MAX_SYNC_IMAGE_BYTES)
+                                .map(|b| encode_base64url(&b))
+                        };
+                        (true, b64)
+                    }
+                    _ => (false, None),
+                };
+                SyncPinRecord {
+                    hash: it.hash.clone(),
+                    mime: it.mime.clone(),
+                    text: if is_image { String::new() } else { it.text.clone() },
+                    html: it.html.clone(),
+                    source_app: it.source_app.clone(),
+                    created_at: it.created_at,
+                    used_at: it.used_at,
+                    pin_updated_at: it.pin_updated_at,
+                    tag: it.tag,
+                    is_image,
+                    image_b64,
+                }
+            })
+            .collect();
+
+        SyncBundle {
+            pins,
+            tombstones: self.sync_tombstones.clone(),
+        }
+    }
+
+    pub fn merge_sync_bundle(&mut self, bundle: SyncBundle) -> bool {
+        let mut items_changed = false;
+        let mut tomb_changed = false;
+
+        for tomb in bundle.tombstones {
+            if tomb.hash.is_empty() {
+                continue;
+            }
+            if tomb.deleted_at_ms > self.tombstone_ts(&tomb.hash) {
+                self.record_tombstone(&tomb.hash, tomb.deleted_at_ms);
+                tomb_changed = true;
+            }
+        }
+        self.prune_old_tombstones();
+
+        let tomb_map: HashMap<String, u64> = self
+            .sync_tombstones
+            .iter()
+            .map(|t| (t.hash.clone(), t.deleted_at_ms))
+            .collect();
+
+        for it in &mut self.items {
+            if it.pinned {
+                if let Some(&del_ts) = tomb_map.get(&it.hash) {
+                    if del_ts > it.pin_updated_at {
+                        it.pinned = false;
+                        it.pin_updated_at = del_ts;
+                        items_changed = true;
+                    }
+                }
+            }
+        }
+
+        for rec in bundle.pins {
+            if rec.hash.is_empty() {
+                continue;
+            }
+            let effective_ts = if rec.pin_updated_at == 0 {
+                rec.used_at.saturating_mul(1000).max(1)
+            } else {
+                rec.pin_updated_at
+            };
+            if tomb_map.get(&rec.hash).copied().unwrap_or(0) >= effective_ts {
+                continue;
+            }
+
+            if let Some(existing) = self.items.iter_mut().find(|i| i.hash == rec.hash) {
+                if !existing.pinned {
+                    let prev_ts = existing.pin_updated_at;
+                    existing.pinned = true;
+                    existing.pin_updated_at = effective_ts;
+                    existing.used_at = existing.used_at.max(rec.used_at);
+                    if existing.tag.is_none() || effective_ts > prev_ts {
+                        existing.tag = rec.tag;
+                    }
+                    if existing.html.is_none() {
+                        existing.html = rec.html.clone().filter(|h| !h.trim().is_empty() && h.len() <= MAX_HTML_BYTES);
+                    }
+                    items_changed = true;
+                } else if effective_ts > existing.pin_updated_at {
+                    existing.pin_updated_at = effective_ts;
+                    existing.tag = rec.tag;
+                    existing.used_at = existing.used_at.max(rec.used_at);
+                    if let Some(h) = rec.html.clone().filter(|h| !h.trim().is_empty() && h.len() <= MAX_HTML_BYTES) {
+                        existing.html = Some(h);
+                    }
+                    items_changed = true;
+                }
+                continue;
+            }
+
+            if rec.is_image {
+                let Some(b64) = rec.image_b64 else {
+                    continue;
+                };
+                let Ok(bytes) = decode_base64url(&b64) else {
+                    continue;
+                };
+                if bytes.is_empty() || bytes.len() > MAX_SYNC_IMAGE_BYTES {
+                    continue;
+                }
+                if sha256_hex(&bytes) != rec.hash {
+                    continue;
+                }
+                let (width, height) = image_dimensions(&rec.mime, &bytes);
+                if width > 0 && height > 0 && (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS {
+                    continue;
+                }
+                if let Some(k) = &self.key {
+                    let blob_path = self.data_dir.join("blobs").join(format!("{}.enc", rec.hash));
+                    if store::save_blob(&blob_path, k, &bytes).is_err() {
+                        continue;
+                    }
+                } else {
+                    let fallback = self.runtime_dir.join("outgoing").join(format!("{}.img", rec.hash));
+                    let _ = store::write_private(&fallback, &bytes);
+                }
+                let id = self.next_id;
+                self.next_id += 1;
+                let item = ClipItem {
+                    id,
+                    hash: rec.hash.clone(),
+                    kind: ClipKind::Image {
+                        mime: rec.mime.clone(),
+                        width,
+                        height,
+                        bytes: bytes.len(),
+                        blob_id: rec.hash,
+                    },
+                    text: format!("Image {width}×{height}"),
+                    preview: if width > 0 && height > 0 {
+                        format!("Image · {width}×{height}")
+                    } else {
+                        "Copied image".into()
+                    },
+                    html: None,
+                    mime: rec.mime,
+                    source_app: sanitize_display(&rec.source_app),
+                    created_at: rec.created_at,
+                    used_at: rec.used_at,
+                    pinned: true,
+                    pin_updated_at: effective_ts,
+                    tag: rec.tag,
+                };
+                self.items.push(item);
+                items_changed = true;
+            } else {
+                if rec.text.len() > MAX_TEXT_BYTES || rec.text.trim().is_empty() {
+                    continue;
+                }
+                if sha256_hex(rec.text.as_bytes()) != rec.hash {
+                    continue;
+                }
+                let (kind, preview) = classify_text(&rec.mime, &rec.text);
+                let html = rec.html.filter(|h| !h.trim().is_empty() && h.len() <= MAX_HTML_BYTES);
+                let id = self.next_id;
+                self.next_id += 1;
+                let item = ClipItem {
+                    id,
+                    hash: rec.hash,
+                    kind,
+                    text: rec.text,
+                    preview,
+                    html,
+                    mime: rec.mime,
+                    source_app: sanitize_display(&rec.source_app),
+                    created_at: rec.created_at,
+                    used_at: rec.used_at,
+                    pinned: true,
+                    pin_updated_at: effective_ts,
+                    tag: rec.tag,
+                };
+                self.items.push(item);
+                items_changed = true;
+            }
+        }
+
+        if items_changed {
+            self.revision += 1;
+            if self.persist() {
+                self.gc_blobs();
+            }
+        } else if tomb_changed {
+            self.persist();
+        }
+
+        items_changed
     }
 }
 

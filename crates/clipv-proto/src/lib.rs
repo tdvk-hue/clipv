@@ -6,6 +6,7 @@ pub mod geometry;
 pub mod ipc;
 pub mod privacy;
 pub mod search;
+pub mod sync_code;
 pub mod transform;
 pub mod types;
 

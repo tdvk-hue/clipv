@@ -586,6 +586,7 @@ pub fn demo_items() -> Vec<ClipItem> {
             created_at: now - 40,
             used_at: now - 40,
             pinned: true,
+            pin_updated_at: now.saturating_mul(1000),
             tag: Some(TagColor::Blue),
         },
         ClipItem {
@@ -608,6 +609,7 @@ pub fn demo_items() -> Vec<ClipItem> {
             created_at: now - 180,
             used_at: now - 180,
             pinned: false,
+            pin_updated_at: 0,
             tag: Some(TagColor::Purple),
         },
         ClipItem {
@@ -628,6 +630,7 @@ pub fn demo_items() -> Vec<ClipItem> {
             created_at: now - 420,
             used_at: now - 420,
             pinned: false,
+            pin_updated_at: 0,
             tag: None,
         },
         ClipItem {
@@ -642,6 +645,7 @@ pub fn demo_items() -> Vec<ClipItem> {
             created_at: now - 900,
             used_at: now - 900,
             pinned: false,
+            pin_updated_at: 0,
             tag: Some(TagColor::Green),
         },
         ClipItem {
@@ -659,6 +663,7 @@ pub fn demo_items() -> Vec<ClipItem> {
             created_at: now - 1600,
             used_at: now - 1600,
             pinned: false,
+            pin_updated_at: 0,
             tag: None,
         },
         ClipItem {
@@ -676,6 +681,7 @@ pub fn demo_items() -> Vec<ClipItem> {
             created_at: now - 3600,
             used_at: now - 3600,
             pinned: false,
+            pin_updated_at: 0,
             tag: None,
         },
     ]

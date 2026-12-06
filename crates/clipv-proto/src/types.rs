@@ -134,6 +134,8 @@ pub struct ClipItem {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub pin_updated_at: u64,
+    #[serde(default)]
     pub tag: Option<TagColor>,
 }
 
@@ -221,6 +223,34 @@ pub enum RetentionMode {
     Count,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncRole {
+    #[default]
+    Off,
+    Hub,
+    Client,
+}
+
+pub const DEFAULT_SYNC_PORT: u16 = 47891;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SyncTombstone {
+    pub hash: String,
+    pub deleted_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SyncStatusInfo {
+    pub role: SyncRole,
+    pub paired: bool,
+    pub listen_addr: Option<String>,
+    pub hub_addr: String,
+    pub last_sync_at: Option<u64>,
+    pub last_error: Option<String>,
+    pub pinned_count: usize,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -236,6 +266,9 @@ pub struct AppSettings {
     pub panel_opacity: f64,
     pub paused: bool,
     pub ignored_apps: Vec<String>,
+    pub sync_role: SyncRole,
+    pub sync_hub_addr: String,
+    pub sync_port: u16,
 }
 
 impl Default for AppSettings {
@@ -263,6 +296,9 @@ impl Default for AppSettings {
                 "protonpass".into(),
                 "vaultwarden".into(),
             ],
+            sync_role: SyncRole::Off,
+            sync_hub_addr: String::new(),
+            sync_port: DEFAULT_SYNC_PORT,
         }
     }
 }

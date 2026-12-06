@@ -2,6 +2,7 @@ mod keyring;
 mod server;
 mod state;
 mod store;
+mod sync;
 
 use clipv_proto::ipc::{Client, Reply, Request, socket_path};
 use std::os::unix::fs::PermissionsExt;
@@ -77,6 +78,24 @@ fn run_doctor() {
             println!("Daemon: unreachable ({e})");
             ok = false;
         }
+    }
+
+    if let Ok(Reply::SyncStatus(sync_st)) = Client::connect().and_then(|mut c| c.call(&Request::GetSyncStatus)) {
+        let role = match sync_st.role {
+            clipv_proto::SyncRole::Off => "off",
+            clipv_proto::SyncRole::Hub => "hub",
+            clipv_proto::SyncRole::Client => "client",
+        };
+        let state_str = if let Some(err) = sync_st.last_error {
+            err
+        } else if sync_st.role == clipv_proto::SyncRole::Off {
+            "disabled".into()
+        } else if sync_st.paired {
+            "paired & ready".into()
+        } else {
+            "waiting for pairing".into()
+        };
+        println!("Sync: {} ({state_str})", role);
     }
 
     let home = std::env::var("HOME").unwrap_or_default();

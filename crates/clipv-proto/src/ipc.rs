@@ -1,4 +1,6 @@
-use crate::types::{AppSettings, ClipId, ClipItem, FilterKind, StatusInfo, TagColor};
+use crate::types::{
+    AppSettings, ClipId, ClipItem, FilterKind, StatusInfo, SyncStatusInfo, TagColor,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -71,6 +73,13 @@ pub enum Request {
     },
     ClearUnpinned,
     WipeAll,
+    GetSyncStatus,
+    GetPairingCode,
+    ApplyPairingCode {
+        code: String,
+    },
+    SyncNow,
+    ResetSyncKey,
     Subscribe,
 }
 
@@ -101,6 +110,10 @@ pub enum Reply {
     },
     Changed {
         version: u64,
+    },
+    SyncStatus(SyncStatusInfo),
+    PairingCode {
+        code: String,
     },
     Error {
         message: String,

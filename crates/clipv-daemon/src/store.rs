@@ -1,6 +1,6 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use clipv_proto::ClipItem;
+use clipv_proto::{ClipItem, SyncTombstone};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -37,6 +37,8 @@ pub struct VaultSnapshot {
     pub version: u32,
     pub next_id: u64,
     pub items: Vec<ClipItem>,
+    #[serde(default)]
+    pub sync_tombstones: Vec<SyncTombstone>,
 }
 
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -105,11 +107,17 @@ struct StoredItemRef<'a> {
     text_ext: bool,
 }
 
+fn slice_is_empty(s: &[SyncTombstone]) -> bool {
+    s.is_empty()
+}
+
 #[derive(Serialize)]
 struct StoredSnapshotRef<'a> {
     version: u32,
     next_id: u64,
     items: Vec<StoredItemRef<'a>>,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    sync_tombstones: &'a [SyncTombstone],
 }
 
 #[derive(Deserialize)]
@@ -125,14 +133,22 @@ struct StoredSnapshot {
     version: u32,
     next_id: u64,
     items: Vec<StoredItem>,
+    #[serde(default)]
+    sync_tombstones: Vec<SyncTombstone>,
 }
 
 #[cfg(test)]
 pub fn save_vault(path: &Path, key: &Key, snap: &VaultSnapshot) -> io::Result<()> {
-    save_items(path, key, snap.next_id, &snap.items)
+    save_items(path, key, snap.next_id, &snap.items, &snap.sync_tombstones)
 }
 
-pub fn save_items(path: &Path, key: &Key, next_id: u64, items: &[ClipItem]) -> io::Result<()> {
+pub fn save_items(
+    path: &Path,
+    key: &Key,
+    next_id: u64,
+    items: &[ClipItem],
+    sync_tombstones: &[SyncTombstone],
+) -> io::Result<()> {
     let blobs = blobs_dir(path);
     let mut stored = Vec::with_capacity(items.len());
     for it in items {
@@ -154,6 +170,7 @@ pub fn save_items(path: &Path, key: &Key, next_id: u64, items: &[ClipItem]) -> i
                 created_at: it.created_at,
                 used_at: it.used_at,
                 pinned: it.pinned,
+                pin_updated_at: it.pin_updated_at,
                 tag: it.tag,
             };
             stored.push(StoredItemRef { item: std::borrow::Cow::Owned(slim), text_ext: true });
@@ -161,7 +178,12 @@ pub fn save_items(path: &Path, key: &Key, next_id: u64, items: &[ClipItem]) -> i
             stored.push(StoredItemRef { item: std::borrow::Cow::Borrowed(it), text_ext: false });
         }
     }
-    let snap = StoredSnapshotRef { version: VAULT_VERSION, next_id, items: stored };
+    let snap = StoredSnapshotRef {
+        version: VAULT_VERSION,
+        next_id,
+        items: stored,
+        sync_tombstones,
+    };
     let mut plain = serde_json::to_vec(&snap).map_err(io::Error::other)?;
     let enc = encrypt_with_aad(key, MAGIC, &plain);
     plain.zeroize();
@@ -205,7 +227,12 @@ pub fn load_vault(path: &Path, key: &Key) -> Loaded {
         }
         items.push(item);
     }
-    Loaded::Ok(VaultSnapshot { version: stored.version, next_id: stored.next_id, items })
+    Loaded::Ok(VaultSnapshot {
+        version: stored.version,
+        next_id: stored.next_id,
+        items,
+        sync_tombstones: stored.sync_tombstones,
+    })
 }
 
 pub fn save_blob(path: &Path, key: &Key, plain_bytes: &[u8]) -> io::Result<()> {
@@ -242,8 +269,10 @@ mod tests {
                 created_at: 100,
                 used_at: 100,
                 pinned: true,
+                pin_updated_at: 100,
                 tag: Some(clipv_proto::TagColor::Blue),
             }],
+            sync_tombstones: Vec::new(),
         };
         save_vault(&path, &k, &snap).unwrap();
         snap.items.clear();

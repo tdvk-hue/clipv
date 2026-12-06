@@ -1,4 +1,6 @@
-use clipv_proto::{AnchorMode, AppSettings, PasteMode, RetentionMode, ThemeMode};
+use clipv_proto::{
+    AnchorMode, AppSettings, PasteMode, RetentionMode, SyncRole, SyncStatusInfo, ThemeMode,
+};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -10,6 +12,11 @@ pub struct SettingsCallbacks {
     pub on_clear_unpinned: Rc<dyn Fn()>,
     pub on_wipe_all: Rc<dyn Fn()>,
     pub on_toast: Rc<dyn Fn(String)>,
+    pub on_get_sync_status: Rc<dyn Fn() -> Option<SyncStatusInfo>>,
+    pub on_copy_pairing_code: Rc<dyn Fn() -> Result<String, String>>,
+    pub on_apply_pairing_code: Rc<dyn Fn(&str) -> Result<SyncStatusInfo, String>>,
+    pub on_sync_now: Rc<dyn Fn() -> Result<SyncStatusInfo, String>>,
+    pub on_reset_sync_key: Rc<dyn Fn() -> Result<SyncStatusInfo, String>>,
 }
 
 pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::Box {
@@ -395,6 +402,190 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     priv_group.append(&priv_inner);
     body.append(&priv_group);
 
+    // ==================== PINNED SYNC ====================
+    body.append(&eyebrow("PINNED SYNC"));
+    let sync_group = pref_group();
+
+    let role_row = pref_row(
+        "Sync pinned clips",
+        Some("Encrypted over Tailscale — pinned items only"),
+        false,
+    );
+
+    let hub_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    hub_box.add_css_class("pref-row");
+    hub_box.add_css_class("pref-row-sep");
+
+    let hub_status_lbl = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    hub_status_lbl.add_css_class("pref-row-sub");
+    hub_box.append(&hub_status_lbl);
+
+    let hub_btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let copy_code_btn = gtk::Button::with_label("Copy pairing code");
+    copy_code_btn.add_css_class("secondary-pill");
+    copy_code_btn.set_hexpand(true);
+    let reset_key_btn = gtk::Button::with_label("New key");
+    reset_key_btn.add_css_class("secondary-pill");
+    hub_btns.append(&copy_code_btn);
+    hub_btns.append(&reset_key_btn);
+    hub_box.append(&hub_btns);
+
+    let client_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    client_box.add_css_class("pref-row");
+    client_box.add_css_class("pref-row-sep");
+
+    let client_status_lbl = gtk::Label::builder().xalign(0.0).wrap(true).build();
+    client_status_lbl.add_css_class("pref-row-sub");
+    client_box.append(&client_status_lbl);
+
+    let pair_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let code_entry = gtk::Entry::builder()
+        .placeholder_text("Paste pairing code from Hub…")
+        .hexpand(true)
+        .build();
+    code_entry.add_css_class("app-add-entry");
+    let link_btn = gtk::Button::with_label("Link");
+    link_btn.add_css_class("secondary-pill");
+    pair_row.append(&code_entry);
+    pair_row.append(&link_btn);
+    client_box.append(&pair_row);
+
+    let sync_now_btn = gtk::Button::with_label("Sync now");
+    sync_now_btn.add_css_class("secondary-pill");
+    sync_now_btn.set_halign(gtk::Align::Start);
+    client_box.append(&sync_now_btn);
+
+    let update_sync_panel: Rc<dyn Fn(Option<SyncStatusInfo>)> = {
+        let st = Rc::clone(&state);
+        let hub_w = hub_box.clone();
+        let cli_w = client_box.clone();
+        let hub_lbl = hub_status_lbl.clone();
+        let cli_lbl = client_status_lbl.clone();
+        let get_st = Rc::clone(&cb.on_get_sync_status);
+        Rc::new(move |explicit| {
+            let role = st.borrow().sync_role;
+            hub_w.set_visible(role == SyncRole::Hub);
+            cli_w.set_visible(role == SyncRole::Client);
+            let info = explicit.or_else(|| get_st());
+            if role == SyncRole::Hub {
+                let text = info
+                    .as_ref()
+                    .map(|s| format_sync_summary(s, true))
+                    .unwrap_or_else(|| "Hub ready — click Copy pairing code to link another PC".into());
+                hub_lbl.set_text(&text);
+            } else if role == SyncRole::Client {
+                let text = info
+                    .as_ref()
+                    .map(|s| format_sync_summary(s, false))
+                    .unwrap_or_else(|| "Paste the pairing code from your Hub PC to link".into());
+                cli_lbl.set_text(&text);
+            }
+        })
+    };
+
+    let role_seg = segmented(
+        &["Off", "Hub", "Connect"],
+        match state.borrow().sync_role {
+            SyncRole::Off => 0,
+            SyncRole::Hub => 1,
+            SyncRole::Client => 2,
+        },
+        {
+            let st = Rc::clone(&state);
+            let save = Rc::clone(&cb.on_save);
+            let refresh = Rc::clone(&update_sync_panel);
+            move |idx| {
+                st.borrow_mut().sync_role = match idx {
+                    1 => SyncRole::Hub,
+                    2 => SyncRole::Client,
+                    _ => SyncRole::Off,
+                };
+                save(st.borrow().clone());
+                refresh(None);
+            }
+        },
+    );
+    role_row.append(&role_seg);
+    sync_group.append(&role_row);
+    sync_group.append(&hub_box);
+    sync_group.append(&client_box);
+    body.append(&sync_group);
+
+    update_sync_panel(None);
+
+    {
+        let copy_cb = Rc::clone(&cb.on_copy_pairing_code);
+        let toast = Rc::clone(&cb.on_toast);
+        let st = Rc::clone(&state);
+        let refresh = Rc::clone(&update_sync_panel);
+        copy_code_btn.connect_clicked(move |_| match copy_cb() {
+            Ok(msg) => {
+                st.borrow_mut().sync_role = SyncRole::Hub;
+                toast(msg);
+                refresh(None);
+            }
+            Err(e) => toast(e),
+        });
+    }
+    {
+        let reset_cb = Rc::clone(&cb.on_reset_sync_key);
+        let toast = Rc::clone(&cb.on_toast);
+        let refresh = Rc::clone(&update_sync_panel);
+        confirm_on_second_click(&reset_key_btn, "New key", "Replace key?", move || {
+            match reset_cb() {
+                Ok(info) => {
+                    toast("Created new Sync Key — re-pair connected devices".into());
+                    refresh(Some(info));
+                }
+                Err(e) => toast(e),
+            }
+        });
+    }
+    {
+        let entry = code_entry.clone();
+        let apply_cb = Rc::clone(&cb.on_apply_pairing_code);
+        let toast = Rc::clone(&cb.on_toast);
+        let st = Rc::clone(&state);
+        let refresh = Rc::clone(&update_sync_panel);
+        let do_link: Rc<dyn Fn()> = Rc::new(move || {
+            let txt = entry.text().to_string();
+            match apply_cb(&txt) {
+                Ok(info) => {
+                    entry.set_text("");
+                    st.borrow_mut().sync_role = info.role;
+                    st.borrow_mut().sync_hub_addr = info.hub_addr.clone();
+                    if let Some(err) = &info.last_error {
+                        toast(format!("Paired ({err})"));
+                    } else {
+                        toast("Linked & synced pinned clips".into());
+                    }
+                    refresh(Some(info));
+                }
+                Err(e) => toast(e),
+            }
+        });
+        let f1 = Rc::clone(&do_link);
+        link_btn.connect_clicked(move |_| f1());
+        let f2 = Rc::clone(&do_link);
+        code_entry.connect_activate(move |_| f2());
+    }
+    {
+        let sync_cb = Rc::clone(&cb.on_sync_now);
+        let toast = Rc::clone(&cb.on_toast);
+        let refresh = Rc::clone(&update_sync_panel);
+        sync_now_btn.connect_clicked(move |_| match sync_cb() {
+            Ok(info) => {
+                if let Some(err) = &info.last_error {
+                    toast(err.clone());
+                } else {
+                    toast("Pinned clips in sync".into());
+                }
+                refresh(Some(info));
+            }
+            Err(e) => toast(e),
+        });
+    }
+
     // ==================== DATA ====================
     body.append(&eyebrow("DATA"));
     let data_group = pref_group();
@@ -599,5 +790,50 @@ fn make_bar_even(bar: &gtk::Box) {
     while let Some(c) = child {
         c.set_hexpand(true);
         child = c.next_sibling();
+    }
+}
+
+fn format_sync_summary(st: &SyncStatusInfo, is_hub: bool) -> String {
+    let pins = format!("{} pinned", st.pinned_count);
+    if let Some(err) = &st.last_error {
+        return format!("{err} · {pins}");
+    }
+    let last = st
+        .last_sync_at
+        .map(format_sync_age)
+        .unwrap_or_else(|| "never".into());
+    if is_hub {
+        if st.listen_addr.is_some() {
+            if st.last_sync_at.is_some() {
+                format!("Listening over Tailscale · synced {last} · {pins}")
+            } else {
+                format!("Listening over Tailscale · {pins}")
+            }
+        } else {
+            format!("Starting Tailscale listener… · {pins}")
+        }
+    } else if !st.paired {
+        format!("Not linked yet — paste pairing code from Hub · {pins}")
+    } else if st.last_sync_at.is_some() {
+        format!("Linked · synced {last} · {pins}")
+    } else {
+        format!("Linked · waiting for sync · {pins}")
+    }
+}
+
+fn format_sync_age(ts: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(ts);
+    let diff = now.saturating_sub(ts);
+    if diff < 60 {
+        "just now".into()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86400)
     }
 }

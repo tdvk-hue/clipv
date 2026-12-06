@@ -33,7 +33,8 @@ pub fn should_ignore_clip(
             return true;
         }
     } else if let Some(t) = text {
-        if t.trim().is_empty() {
+        let trimmed = t.trim();
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("clipv-sync-v1:") {
             return true;
         }
     }
@@ -54,6 +55,14 @@ mod tests {
         assert!(should_ignore_clip(&s, "text/plain", Some("s3cr3t"), "firefox.desktop", true, None));
         assert!(should_ignore_clip(&s, "x-kde-passwordManagerHint", Some("1"), "firefox.desktop", false, None));
         assert!(should_ignore_clip(&s, "text/plain", Some("   \n  "), "firefox.desktop", false, None));
+        assert!(should_ignore_clip(
+            &s,
+            "text/plain",
+            Some("clipv-sync-v1:100.64.0.1:47891:abcd"),
+            "clipv-ui",
+            false,
+            None,
+        ));
         assert!(!should_ignore_clip(&s, "text/plain", Some("hello"), "firefox.desktop", false, None));
     }
 

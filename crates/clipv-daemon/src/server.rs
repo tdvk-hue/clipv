@@ -1,4 +1,5 @@
 use crate::state::State;
+use crate::sync::SyncManager;
 use clipv_proto::ipc::{Reply, Request, runtime_dir, socket_path};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -14,7 +15,7 @@ const MAX_IPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
 static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
-type Subscribers = Arc<Mutex<Vec<UnixStream>>>;
+pub(crate) type Subscribers = Arc<Mutex<Vec<UnixStream>>>;
 
 extern "C" fn handle_sig(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
@@ -81,6 +82,7 @@ pub fn serve() -> io::Result<()> {
 
     let state = Arc::new(Mutex::new(State::load()));
     let subs: Subscribers = Arc::new(Mutex::new(Vec::new()));
+    let sync_mgr = SyncManager::start(Arc::clone(&state), Arc::clone(&subs));
 
     let mut poll_fds = [
         libc::pollfd {
@@ -125,7 +127,8 @@ pub fn serve() -> io::Result<()> {
                     Ok((stream, _)) => {
                         let st = Arc::clone(&state);
                         let sb = Arc::clone(&subs);
-                        if let Err(e) = std::thread::Builder::new().spawn(move || handle_conn(stream, st, sb)) {
+                        let sm = Arc::clone(&sync_mgr);
+                        if let Err(e) = std::thread::Builder::new().spawn(move || handle_conn(stream, st, sb, sm)) {
                             eprintln!("clipvd: connection dropped: {e}");
                         }
                     }
@@ -136,6 +139,7 @@ pub fn serve() -> io::Result<()> {
         }
     }
 
+    sync_mgr.stop();
     WAKE_WRITE_FD.store(-1, Ordering::SeqCst);
     unsafe {
         libc::close(wake_read_fd);
@@ -145,7 +149,7 @@ pub fn serve() -> io::Result<()> {
     Ok(())
 }
 
-fn broadcast_change(subs: &Subscribers, version: u64) {
+pub(crate) fn broadcast_change(subs: &Subscribers, version: u64) {
     let Ok(mut payload) = serde_json::to_string(&Reply::Changed { version }) else {
         return;
     };
@@ -155,7 +159,12 @@ fn broadcast_change(subs: &Subscribers, version: u64) {
     guard.retain_mut(|stream| stream.write_all(bytes).is_ok() && stream.flush().is_ok());
 }
 
-fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, subs: Subscribers) {
+fn handle_conn(
+    stream: UnixStream,
+    state: Arc<Mutex<State>>,
+    subs: Subscribers,
+    sync_mgr: Arc<SyncManager>,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -210,7 +219,66 @@ fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, subs: Subscribers) 
                 }
                 break;
             }
+            Ok(Request::GetSyncStatus) => {
+                let reply = Reply::SyncStatus(sync_mgr.status(&state));
+                if let Ok(mut out) = serde_json::to_string(&reply) {
+                    out.push('\n');
+                    if writer.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+            Ok(Request::GetPairingCode) => {
+                let reply = sync_mgr.get_pairing_code(&state);
+                if let Ok(mut out) = serde_json::to_string(&reply) {
+                    out.push('\n');
+                    if writer.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+            Ok(Request::ApplyPairingCode { code }) => {
+                let reply = sync_mgr.apply_pairing_code(&state, &subs, &code);
+                if let Ok(mut out) = serde_json::to_string(&reply) {
+                    out.push('\n');
+                    if writer.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+            Ok(Request::SyncNow) => {
+                let reply = sync_mgr.sync_now(&state, &subs);
+                if let Ok(mut out) = serde_json::to_string(&reply) {
+                    out.push('\n');
+                    if writer.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+            Ok(Request::ResetSyncKey) => {
+                let reply = sync_mgr.reset_sync_key(&state);
+                if let Ok(mut out) = serde_json::to_string(&reply) {
+                    out.push('\n');
+                    if writer.write_all(out.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
             Ok(req) => {
+                let should_wake_sync = matches!(
+                    req,
+                    Request::UpdateSettings { .. }
+                        | Request::TogglePin { .. }
+                        | Request::SetTag { .. }
+                        | Request::UpdateText { .. }
+                        | Request::Delete { .. }
+                        | Request::WipeAll
+                );
                 let (reply, changed_rev) = {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     let prev = guard.revision();
@@ -218,6 +286,9 @@ fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, subs: Subscribers) 
                     let next = guard.revision();
                     (reply, (next != prev).then_some(next))
                 };
+                if should_wake_sync {
+                    sync_mgr.notify();
+                }
                 if let Some(ver) = changed_rev {
                     broadcast_change(&subs, ver);
                 }

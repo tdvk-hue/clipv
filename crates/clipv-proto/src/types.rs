@@ -195,6 +195,26 @@ pub enum AnchorMode {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum PasteMode {
+    #[default]
+    Smart,
+    Always,
+    #[serde(rename = "copy")]
+    CopyOnly,
+}
+
+impl PasteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Always => "always",
+            Self::CopyOnly => "copy",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum RetentionMode {
     #[default]
     Age,
@@ -205,7 +225,7 @@ pub enum RetentionMode {
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
-    pub auto_paste: bool,
+    pub paste_mode: PasteMode,
     pub pin_to_top: bool,
     pub anchor_mode: AnchorMode,
     pub retention_mode: RetentionMode,
@@ -222,7 +242,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
-            auto_paste: true,
+            paste_mode: PasteMode::Smart,
             pin_to_top: false,
             anchor_mode: AnchorMode::Smart,
             retention_mode: RetentionMode::Age,

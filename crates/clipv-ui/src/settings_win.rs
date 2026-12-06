@@ -1,4 +1,4 @@
-use clipv_proto::{AnchorMode, AppSettings, RetentionMode, ThemeMode};
+use clipv_proto::{AnchorMode, AppSettings, PasteMode, RetentionMode, ThemeMode};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -160,22 +160,32 @@ pub fn build_settings_view(current: AppSettings, cb: SettingsCallbacks) -> gtk::
     pos_row.append(&pos_seg);
     beh_group.append(&pos_row);
 
-    let paste_row = pref_row("Paste immediately", Some("Insert directly on click or Enter"), true);
-    let paste_sw = gtk::Switch::builder()
-        .active(state.borrow().auto_paste)
-        .valign(gtk::Align::Center)
-        .build();
-    paste_sw.add_css_class("clipv-switch");
-    {
-        let st = Rc::clone(&state);
-        let save = Rc::clone(&cb.on_save);
-        paste_sw.connect_state_set(move |_, active| {
-            st.borrow_mut().auto_paste = active;
-            save(st.borrow().clone());
-            gtk::glib::Propagation::Proceed
-        });
-    }
-    paste_row.append(&paste_sw);
+    let paste_row = pref_row(
+        "Paste on select",
+        Some("Smart pastes when typing in a box or terminal; otherwise copies only"),
+        true,
+    );
+    let paste_seg = segmented(
+        &["Smart", "Always", "Copy"],
+        match state.borrow().paste_mode {
+            PasteMode::Smart => 0,
+            PasteMode::Always => 1,
+            PasteMode::CopyOnly => 2,
+        },
+        {
+            let st = Rc::clone(&state);
+            let save = Rc::clone(&cb.on_save);
+            move |idx| {
+                st.borrow_mut().paste_mode = match idx {
+                    1 => PasteMode::Always,
+                    2 => PasteMode::CopyOnly,
+                    _ => PasteMode::Smart,
+                };
+                save(st.borrow().clone());
+            }
+        },
+    );
+    paste_row.append(&paste_seg);
     beh_group.append(&paste_row);
 
     let pin_top_row = pref_row(

@@ -1479,13 +1479,13 @@ impl ClipVApp {
             return;
         };
         let _ = c.call(&Request::Touch { id });
-        let auto_paste = self.settings.borrow().auto_paste;
+        let paste_mode = self.settings.borrow().paste_mode;
 
         if let Some(img_path) = image_file {
             self.hide();
             // After a paste the text cursor has moved; open fresh next time.
             self.last_close.set(None);
-            self.shell.paste_item(&item.mime, &img_path, true, auto_paste);
+            self.shell.paste_item(&item.mime, &img_path, true, paste_mode);
         } else if !force_plain {
             if let Some(html) = item.html.as_deref() {
                 let html_prov = gdk::ContentProvider::for_bytes("text/html", &glib::Bytes::from(html.as_bytes()));
@@ -1501,29 +1501,29 @@ impl ClipVApp {
                 self.hide();
                 // After a paste the text cursor has moved; open fresh next time.
                 self.last_close.set(None);
-                if !self.shell.refocus_and_paste(auto_paste) {
-                    self.shell.paste_item("text/plain", &item.text, false, auto_paste);
+                if !self.shell.refocus_and_paste(paste_mode) {
+                    self.shell.paste_item("text/plain", &item.text, false, paste_mode);
                 }
                 return;
             }
             self.hide();
             // After a paste the text cursor has moved; open fresh next time.
             self.last_close.set(None);
-            self.shell.paste_item(item.mime.as_str(), &item.text, false, auto_paste);
+            self.shell.paste_item(item.mime.as_str(), &item.text, false, paste_mode);
         } else {
             self.hide();
             // After a paste the text cursor has moved; open fresh next time.
             self.last_close.set(None);
-            self.shell.paste_item("text/plain", &item.text, false, auto_paste);
+            self.shell.paste_item("text/plain", &item.text, false, paste_mode);
         }
     }
 
     fn paste_raw_text(&self, text: &str) {
-        let auto_paste = self.settings.borrow().auto_paste;
+        let paste_mode = self.settings.borrow().paste_mode;
         self.hide();
         // After a paste the text cursor has moved; open fresh next time.
         self.last_close.set(None);
-        self.shell.paste_item("text/plain", text, false, auto_paste);
+        self.shell.paste_item("text/plain", text, false, paste_mode);
     }
 
     fn toggle_pin(self: &Rc<Self>, id: ClipId) {

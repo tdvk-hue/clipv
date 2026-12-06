@@ -5,7 +5,7 @@ use clipv_proto::ipc::{Reply, Request, runtime_dir};
 use clipv_proto::privacy::should_ignore_clip;
 use clipv_proto::search::fuzzy_token_score;
 use clipv_proto::{
-    AppSettings, ClipItem, ClipKind, FilterKind, RetentionMode, StatusInfo, sha256_hex,
+    AppSettings, ClipItem, ClipKind, FilterKind, PasteMode, RetentionMode, StatusInfo, sha256_hex,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -952,30 +952,47 @@ fn load_settings(config_dir: &PathBuf) -> AppSettings {
     let Ok(bytes) = fs::read(&p) else {
         return AppSettings::default();
     };
-    if let Ok(s) = serde_json::from_slice::<AppSettings>(&bytes) {
-        return sanitize_settings(s);
-    }
-    // One value is wrong. Keep every value that is fine instead of throwing
-    // the whole file away (which would switch "pause" off again).
-    let mut good = match serde_json::to_value(AppSettings::default()) {
-        Ok(serde_json::Value::Object(m)) => m,
-        _ => return AppSettings::default(),
-    };
-    if let Ok(serde_json::Value::Object(file)) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        for (k, v) in file {
-            if !good.contains_key(&k) {
-                continue;
-            }
-            let previous = good.insert(k.clone(), v);
-            if serde_json::from_value::<AppSettings>(serde_json::Value::Object(good.clone())).is_err() {
-                eprintln!("clipvd: ignoring invalid setting {k:?}");
-                if let Some(prev) = previous {
-                    good.insert(k, prev);
+    let raw_obj = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| match v {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        });
+
+    let mut loaded = if let Ok(s) = serde_json::from_slice::<AppSettings>(&bytes) {
+        sanitize_settings(s)
+    } else {
+        // One value is wrong. Keep every value that is fine instead of throwing
+        // the whole file away (which would switch "pause" off again).
+        let mut good = match serde_json::to_value(AppSettings::default()) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => return AppSettings::default(),
+        };
+        if let Some(ref file) = raw_obj {
+            for (k, v) in file {
+                if !good.contains_key(k) {
+                    continue;
+                }
+                let previous = good.insert(k.clone(), v.clone());
+                if serde_json::from_value::<AppSettings>(serde_json::Value::Object(good.clone())).is_err() {
+                    eprintln!("clipvd: ignoring invalid setting {k:?}");
+                    if let Some(prev) = previous {
+                        good.insert(k.clone(), prev);
+                    }
                 }
             }
         }
+        sanitize_settings(serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default())
+    };
+
+    if let Some(ref file) = raw_obj {
+        if !file.contains_key("paste_mode")
+            && file.get("auto_paste").and_then(|v| v.as_bool()) == Some(false)
+        {
+            loaded.paste_mode = PasteMode::CopyOnly;
+        }
     }
-    sanitize_settings(serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default())
+    loaded
 }
 
 fn save_settings(config_dir: &PathBuf, settings: &AppSettings) {
@@ -1817,5 +1834,26 @@ mod tests {
             search_top.iter().map(|i| i.id).collect::<Vec<_>>(),
             vec![id_old, id_new]
         );
+    }
+
+    #[test]
+    fn legacy_auto_paste_setting_migrates_cleanly_to_paste_mode() {
+        assert_eq!(AppSettings::default().paste_mode, PasteMode::Smart);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().to_path_buf();
+
+        fs::write(cfg.join("settings.json"), r#"{"auto_paste": true}"#).unwrap();
+        assert_eq!(load_settings(&cfg).paste_mode, PasteMode::Smart);
+
+        fs::write(cfg.join("settings.json"), r#"{"auto_paste": false}"#).unwrap();
+        assert_eq!(load_settings(&cfg).paste_mode, PasteMode::CopyOnly);
+
+        fs::write(
+            cfg.join("settings.json"),
+            r#"{"auto_paste": false, "paste_mode": "always"}"#,
+        )
+        .unwrap();
+        assert_eq!(load_settings(&cfg).paste_mode, PasteMode::Always);
     }
 }

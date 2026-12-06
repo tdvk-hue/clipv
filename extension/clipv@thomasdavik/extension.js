@@ -26,6 +26,7 @@ const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'imag
 const TERMINAL_MARKERS = [
     'ptyxis', 'gnome-terminal', 'kgx', 'console', 'alacritty',
     'kitty', 'wezterm', 'foot', 'konsole', 'terminator', 'tilix', 'ghostty',
+    'xfce4-terminal', 'urxvt', 'xterm',
 ];
 
 const IFACE = `
@@ -63,8 +64,17 @@ const IFACE = `
       <arg type="b" direction="in" name="is_file_path"/>
       <arg type="b" direction="in" name="auto_paste"/>
     </method>
+    <method name="PasteItemMode">
+      <arg type="s" direction="in" name="mime"/>
+      <arg type="s" direction="in" name="content_or_path"/>
+      <arg type="b" direction="in" name="is_file_path"/>
+      <arg type="s" direction="in" name="paste_mode"/>
+    </method>
     <method name="RefocusAndPaste">
       <arg type="b" direction="in" name="auto_paste"/>
+    </method>
+    <method name="RefocusAndPasteMode">
+      <arg type="s" direction="in" name="paste_mode"/>
     </method>
   </interface>
 </node>`;
@@ -79,8 +89,16 @@ export default class ClipVBridge extends Extension {
         this._lastCaretUs = 0;
         this._caretWin = null;
         this._textInputActive = false;
+        this._ibusTextActive = false;
+        this._textInputWin = null;
+        this._targetWritable = false;
+        this._virtualKeyboard = null;
         this._suppressUntilUs = 0;
         this._pasteTimerId = 0;
+        this._pasteTimeoutId = 0;
+        this._pasteFocusSignalId = 0;
+        this._pasteReleaseTimerId = 0;
+        this._heldKeys = [];
         this._prewarmId = 0;
         this._seq = 0;
 
@@ -120,6 +138,10 @@ export default class ClipVBridge extends Extension {
                 const id = w?.get_gtk_application_id?.() ?? w?.get_wm_class?.() ?? '';
                 if (w && id !== UI_APP_ID) {
                     this._lastFocusWin = w;
+                    if (this._textInputWin && this._textInputWin !== w) {
+                        this._ibusTextActive = false;
+                        this._textInputWin = null;
+                    }
                     if (this._caretWin !== w) {
                         this._lastCaret = null;
                         this._caretWin = null;
@@ -170,10 +192,16 @@ export default class ClipVBridge extends Extension {
                     this._lastCaretUs = GLib.get_monotonic_time();
                     this._caretWin = global.display.focus_window;
                     this._textInputActive = true;
+                    this._ibusTextActive = true;
+                    this._textInputWin = this._caretWin;
                 }
             },
             'focus-in', () => {
+                if (this._uiHasFocus())
+                    return;
                 this._textInputActive = true;
+                this._ibusTextActive = true;
+                this._textInputWin = global.display.focus_window;
             },
             'focus-out', () => {
                 // Losing focus to our own popup is not the user leaving the text.
@@ -181,6 +209,8 @@ export default class ClipVBridge extends Extension {
                     return;
                 this._caretSticky = false;
                 this._textInputActive = false;
+                this._ibusTextActive = false;
+                this._textInputWin = null;
                 this._lastCaret = null;
                 this._caretWin = null;
             },
@@ -221,10 +251,9 @@ export default class ClipVBridge extends Extension {
             GLib.source_remove(this._prewarmId);
             this._prewarmId = 0;
         }
-        if (this._pasteTimerId) {
-            GLib.source_remove(this._pasteTimerId);
-            this._pasteTimerId = 0;
-        }
+        this._cancelPendingPaste();
+        this._flushPendingKeyRelease();
+        this._virtualKeyboard = null;
         Main.inputMethod.disconnectObject(this);
         this._ibusManager?.disconnectObject(this);
         this._ibusManager = null;
@@ -236,6 +265,7 @@ export default class ClipVBridge extends Extension {
         this._settings = null;
         this._lastFocusWin = null;
         this._caretWin = null;
+        this._textInputWin = null;
         this._lastCaret = null;
         this._uiOwner = null;
         if (this._nameId) {
@@ -285,7 +315,7 @@ export default class ClipVBridge extends Extension {
         const focusWin = global.display.focus_window;
         const focusId = focusWin?.get_gtk_application_id?.() ?? focusWin?.get_wm_class() ?? '';
         if (focusWin && focusId !== UI_APP_ID)
-            this._lastFocusWin = focusWin;
+            this._captureTargetContext(focusWin);
 
         Gio.DBus.session.call(
             UI_APP_ID,
@@ -446,7 +476,7 @@ export default class ClipVBridge extends Extension {
         const curFocus = global.display.focus_window;
         const curFocusId = curFocus?.get_gtk_application_id?.() ?? curFocus?.get_wm_class?.() ?? '';
         if (curFocus && curFocusId !== UI_APP_ID)
-            this._lastFocusWin = curFocus;
+            this._captureTargetContext(curFocus);
 
         const focusWin = this._lastFocusWin ?? curFocus;
         const caret = this._resolveCaret(focusWin);
@@ -516,36 +546,161 @@ export default class ClipVBridge extends Extension {
         invocation.return_value(null);
     }
 
-    _scheduleRefocusAndPaste(autoPaste) {
+    _isTerminalWindow(win) {
+        if (!win)
+            return false;
+        const tracker = Shell.WindowTracker.get_default();
+        const appId = (
+            (tracker.get_window_app(win)?.get_id?.() ?? '') + ' ' +
+            (win.get_gtk_application_id?.() ?? '') + ' ' +
+            (win.get_wm_class?.() ?? '')
+        ).toLowerCase();
+        return TERMINAL_MARKERS.some(m => appId.includes(m));
+    }
+
+    _captureTargetContext(win) {
+        if (!win) {
+            this._targetWritable = false;
+            return;
+        }
+        this._lastFocusWin = win;
+        const nowUs = GLib.get_monotonic_time();
+        const hasWaylandText = Boolean(Main.inputMethod.currentFocus);
+        const hasIbusText = this._ibusTextActive &&
+            (!this._textInputWin || this._textInputWin === win);
+        const hasCaret = Boolean(
+            this._lastCaret &&
+            this._caretWin === win &&
+            (nowUs - this._lastCaretUs) < CARET_STALE_US &&
+            (this._textInputActive || this._caretSticky)
+        );
+        this._targetWritable = hasWaylandText || hasIbusText || hasCaret || this._isTerminalWindow(win);
+    }
+
+    _normalizePasteMode(mode) {
+        if (mode === 'always' || mode === 'copy' || mode === 'smart')
+            return mode;
+        return mode ? 'smart' : 'copy';
+    }
+
+    _cancelPendingPaste() {
+        if (this._pasteFocusSignalId) {
+            global.display.disconnect(this._pasteFocusSignalId);
+            this._pasteFocusSignalId = 0;
+        }
+        if (this._pasteTimeoutId) {
+            GLib.source_remove(this._pasteTimeoutId);
+            this._pasteTimeoutId = 0;
+        }
+        if (this._pasteTimerId) {
+            GLib.source_remove(this._pasteTimerId);
+            this._pasteTimerId = 0;
+        }
+    }
+
+    _flushPendingKeyRelease() {
+        if (this._pasteReleaseTimerId) {
+            GLib.source_remove(this._pasteReleaseTimerId);
+            this._pasteReleaseTimerId = 0;
+        }
+        if (!this._virtualKeyboard || !this._heldKeys || this._heldKeys.length === 0)
+            return;
+        const t = GLib.get_monotonic_time();
+        for (const keyval of this._heldKeys) {
+            try {
+                this._virtualKeyboard.notify_keyval(t, keyval, Clutter.KeyState.RELEASED);
+            } catch { /* ignore */ }
+        }
+        this._heldKeys = [];
+    }
+
+    _ensureVirtualKeyboard() {
+        if (this._virtualKeyboard)
+            return this._virtualKeyboard;
+        const seat = global.stage?.context?.get_backend?.()?.get_default_seat?.();
+        if (!seat)
+            throw new Error('ClipV: Clutter default seat unavailable');
+        this._virtualKeyboard = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        return this._virtualKeyboard;
+    }
+
+    _scheduleRefocusAndPaste(pasteMode) {
+        this._cancelPendingPaste();
+        const mode = this._normalizePasteMode(pasteMode);
         const targetWin = this._lastFocusWin;
         if (targetWin && targetWin.get_compositor_private?.()) {
             try {
                 Main.activateWindow(targetWin, global.display.get_current_time_roundtrip());
             } catch { /* window closed */ }
         }
-        if (autoPaste) {
-            if (this._pasteTimerId) {
-                GLib.source_remove(this._pasteTimerId);
+
+        const shouldPaste = mode === 'always' || (mode === 'smart' && this._targetWritable);
+        if (!shouldPaste || !targetWin)
+            return;
+
+        const scheduleInject = () => {
+            if (this._pasteTimerId)
+                return;
+            this._pasteTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 55, () => {
                 this._pasteTimerId = 0;
-            }
-            this._pasteTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 65, () => {
-                this._pasteTimerId = 0;
-                this._injectPaste(targetWin);
+                if (global.display.focus_window === targetWin)
+                    this._injectPaste(targetWin);
                 return GLib.SOURCE_REMOVE;
             });
+        };
+
+        if (global.display.focus_window === targetWin) {
+            scheduleInject();
+            return;
         }
+
+        this._pasteFocusSignalId = global.display.connect('notify::focus-window', () => {
+            if (global.display.focus_window !== targetWin)
+                return;
+            if (this._pasteFocusSignalId) {
+                global.display.disconnect(this._pasteFocusSignalId);
+                this._pasteFocusSignalId = 0;
+            }
+            if (this._pasteTimeoutId) {
+                GLib.source_remove(this._pasteTimeoutId);
+                this._pasteTimeoutId = 0;
+            }
+            scheduleInject();
+        });
+
+        this._pasteTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 350, () => {
+            this._pasteTimeoutId = 0;
+            if (this._pasteFocusSignalId) {
+                global.display.disconnect(this._pasteFocusSignalId);
+                this._pasteFocusSignalId = 0;
+            }
+            if (global.display.focus_window === targetWin)
+                scheduleInject();
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     async RefocusAndPasteAsync([autoPaste], invocation) {
+        return this.RefocusAndPasteModeAsync([autoPaste ? 'smart' : 'copy'], invocation);
+    }
+
+    async RefocusAndPasteModeAsync([pasteMode], invocation) {
         if (!await this._ensureAllowed(invocation))
             return;
 
         this._suppressUntilUs = GLib.get_monotonic_time() + 700_000;
         invocation.return_value(null);
-        this._scheduleRefocusAndPaste(autoPaste);
+        this._scheduleRefocusAndPaste(pasteMode);
     }
 
     async PasteItemAsync([mime, contentOrPath, isFilePath, autoPaste], invocation) {
+        return this.PasteItemModeAsync(
+            [mime, contentOrPath, isFilePath, autoPaste ? 'smart' : 'copy'],
+            invocation,
+        );
+    }
+
+    async PasteItemModeAsync([mime, contentOrPath, isFilePath, pasteMode], invocation) {
         if (!await this._ensureAllowed(invocation))
             return;
 
@@ -568,34 +723,31 @@ export default class ClipVBridge extends Extension {
         }
 
         invocation.return_value(null);
-        this._scheduleRefocusAndPaste(autoPaste);
+        this._scheduleRefocusAndPaste(pasteMode);
     }
 
     _injectPaste(targetWin) {
         try {
-            const tracker = Shell.WindowTracker.get_default();
-            const appId = (
-                (targetWin ? tracker.get_window_app(targetWin)?.get_id() : null) ??
-                targetWin?.get_wm_class?.() ?? ''
-            ).toLowerCase();
-            const isTerminal = TERMINAL_MARKERS.some(m => appId.includes(m));
-
-            const vk = Clutter.get_default_backend()
-                .get_default_seat()
-                .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
-            const t = Clutter.get_current_event_time() * 1000;
+            this._flushPendingKeyRelease();
+            const isTerminal = this._isTerminalWindow(targetWin);
+            const vk = this._ensureVirtualKeyboard();
+            const t = GLib.get_monotonic_time();
 
             vk.notify_keyval(t, Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
             if (isTerminal) {
                 vk.notify_keyval(t, Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
                 vk.notify_keyval(t, Clutter.KEY_V, Clutter.KeyState.PRESSED);
-                vk.notify_keyval(t, Clutter.KEY_V, Clutter.KeyState.RELEASED);
-                vk.notify_keyval(t, Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
+                this._heldKeys = [Clutter.KEY_V, Clutter.KEY_Shift_L, Clutter.KEY_Control_L];
             } else {
                 vk.notify_keyval(t, Clutter.KEY_v, Clutter.KeyState.PRESSED);
-                vk.notify_keyval(t, Clutter.KEY_v, Clutter.KeyState.RELEASED);
+                this._heldKeys = [Clutter.KEY_v, Clutter.KEY_Control_L];
             }
-            vk.notify_keyval(t, Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
+
+            this._pasteReleaseTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 15, () => {
+                this._pasteReleaseTimerId = 0;
+                this._flushPendingKeyRelease();
+                return GLib.SOURCE_REMOVE;
+            });
         } catch (e) {
             console.warn(`ClipV: virtual paste failed: ${e.message}`);
         }

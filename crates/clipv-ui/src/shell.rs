@@ -1,4 +1,4 @@
-use clipv_proto::{AnchorPos, AnchorSource};
+use clipv_proto::{AnchorPos, AnchorSource, PasteMode};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::cell::RefCell;
@@ -107,14 +107,37 @@ impl ShellBridge {
         mime: &str,
         content_or_path: &str,
         is_file_path: bool,
-        auto_paste: bool,
+        paste_mode: PasteMode,
     ) {
         if let Some(bus) = &self.bus {
-            let args = (
+            let args_mode = (
                 mime.to_string(),
                 content_or_path.to_string(),
                 is_file_path,
-                auto_paste,
+                paste_mode.as_str().to_string(),
+            )
+                .to_variant();
+            if bus
+                .call_sync(
+                    Some(BUS),
+                    PATH,
+                    BUS,
+                    "PasteItemMode",
+                    Some(&args_mode),
+                    None,
+                    gio::DBusCallFlags::NO_AUTO_START,
+                    600,
+                    gio::Cancellable::NONE,
+                )
+                .is_ok()
+            {
+                return;
+            }
+            let args_legacy = (
+                mime.to_string(),
+                content_or_path.to_string(),
+                is_file_path,
+                paste_mode != PasteMode::CopyOnly,
             )
                 .to_variant();
             if bus
@@ -123,7 +146,7 @@ impl ShellBridge {
                     PATH,
                     BUS,
                     "PasteItem",
-                    Some(&args),
+                    Some(&args_legacy),
                     None,
                     gio::DBusCallFlags::NO_AUTO_START,
                     600,
@@ -138,17 +161,34 @@ impl ShellBridge {
         fallback_wl_copy(mime, content_or_path, is_file_path);
     }
 
-    pub fn refocus_and_paste(&self, auto_paste: bool) -> bool {
+    pub fn refocus_and_paste(&self, paste_mode: PasteMode) -> bool {
         let Some(bus) = &self.bus else {
             return false;
         };
-        let args = (auto_paste,).to_variant();
+        let args_mode = (paste_mode.as_str().to_string(),).to_variant();
+        if bus
+            .call_sync(
+                Some(BUS),
+                PATH,
+                BUS,
+                "RefocusAndPasteMode",
+                Some(&args_mode),
+                None,
+                gio::DBusCallFlags::NO_AUTO_START,
+                600,
+                gio::Cancellable::NONE,
+            )
+            .is_ok()
+        {
+            return true;
+        }
+        let args_legacy = (paste_mode != PasteMode::CopyOnly,).to_variant();
         bus.call_sync(
             Some(BUS),
             PATH,
             BUS,
             "RefocusAndPaste",
-            Some(&args),
+            Some(&args_legacy),
             None,
             gio::DBusCallFlags::NO_AUTO_START,
             600,

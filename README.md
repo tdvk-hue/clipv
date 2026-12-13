@@ -36,4 +36,9 @@ A fast, Rust-first **Windows + V** clipboard manager for **GNOME (Wayland)** —
 ./install.sh
 ```
 
-Then log out and log back in once so GNOME Shell loads the `clipv@thomasdavik` bridge extension.
+The same installer works on both desktops and picks the right variant itself:
+
+- **GNOME** (Wayland): log out and log back in once so GNOME Shell loads the `clipv@thomasdavik` bridge extension.
+- **Hyprland / Omarchy**: no extension. `clipv-ui` itself watches the clipboard (`wl-paste --watch`),
+  opens at the pointer, and pastes with Omarchy's universal paste. `Super+V` opens ClipV
+  (Omarchy's own clipboard manager stays on `Super+Ctrl+V`). See `hyprland/`.

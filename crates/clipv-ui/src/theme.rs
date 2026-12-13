@@ -861,7 +861,11 @@ pub fn load_css(dynamic: &str) -> gtk::CssProvider {
     let dyn_provider = gtk::CssProvider::new();
     if let Some(display) = gdk::Display::default() {
         let base = gtk::CssProvider::new();
-        base.load_from_string(BASE_CSS);
+        if crate::hypr::active() {
+            base.load_from_string(&format!("{BASE_CSS}\n{}", crate::hypr::HYPR_CSS));
+        } else {
+            base.load_from_string(BASE_CSS);
+        }
         gtk::style_context_add_provider_for_display(
             &display,
             &base,

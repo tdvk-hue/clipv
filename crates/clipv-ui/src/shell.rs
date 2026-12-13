@@ -21,6 +21,9 @@ impl ShellBridge {
     }
 
     pub fn get_anchor(&self) -> Option<AnchorPos> {
+        if crate::hypr::active() {
+            return crate::hypr::get_anchor();
+        }
         let Some(bus) = self.bus.as_ref() else {
             if std::env::var_os("CLIPV_DEBUG").is_some() {
                 eprintln!("clipv-ui: get_anchor: no dbus connection");
@@ -84,6 +87,11 @@ impl ShellBridge {
     }
 
     pub fn set_glass(&self, panes: &[(f64, f64, f64, f64, f64, f64)], done: impl FnOnce(bool) + 'static) {
+        if crate::hypr::active() {
+            // Hyprland blurs behind the pane itself (see `hypr::HYPR_CSS`); nothing to place.
+            done(!panes.is_empty());
+            return;
+        }
         let Some(bus) = &self.bus else {
             done(false);
             return;
@@ -109,6 +117,10 @@ impl ShellBridge {
         is_file_path: bool,
         paste_mode: PasteMode,
     ) {
+        if crate::hypr::active() {
+            crate::hypr::paste_item(mime, content_or_path, is_file_path, paste_mode);
+            return;
+        }
         if let Some(bus) = &self.bus {
             let args_mode = (
                 mime.to_string(),
@@ -162,6 +174,9 @@ impl ShellBridge {
     }
 
     pub fn refocus_and_paste(&self, paste_mode: PasteMode) -> bool {
+        if crate::hypr::active() {
+            return crate::hypr::refocus_and_paste(paste_mode);
+        }
         let Some(bus) = &self.bus else {
             return false;
         };

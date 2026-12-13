@@ -1,6 +1,7 @@
 mod cards;
 mod editor;
 mod emoji;
+mod hypr;
 mod markup;
 mod settings_win;
 mod shell;
@@ -58,6 +59,19 @@ enum ViewMode {
 
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Hyprland / Omarchy: the clipboard watcher and its per-change report (no window).
+    if args.iter().any(|a| a == "--hypr-clip-event") {
+        hypr::clip_event();
+        return glib::ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--hypr-watch") {
+        return if hypr::watch() == std::process::ExitCode::SUCCESS {
+            glib::ExitCode::SUCCESS
+        } else {
+            glib::ExitCode::FAILURE
+        };
+    }
 
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
         let out_path = args.get(pos + 1).expect("usage: --render-preview <png-path> [--dark|--light] [--emoji|--settings]").clone();

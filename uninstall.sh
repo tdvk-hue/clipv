@@ -13,7 +13,15 @@ for arg in "$@"; do
 done
 
 gnome-extensions disable "$UUID" 2>/dev/null || true
+pkill -f "wl-paste --watch .*clipv-ui" 2>/dev/null || true
 pkill -x clipv-ui 2>/dev/null || true
+
+# Hyprland / Omarchy variant: its rules and the line that loads them.
+rm -f "$HOME/.config/hypr/clipv.lua"
+if [ -f "$HOME/.config/hypr/hyprland.lua" ]; then
+    sed -i '/^require("hypr.clipv")$/d' "$HOME/.config/hypr/hyprland.lua"
+    hyprctl reload >/dev/null 2>&1 || true
+fi
 systemctl --user disable --now clipvd.service 2>/dev/null || true
 
 rm -f "$HOME/.config/systemd/user/clipvd.service"
